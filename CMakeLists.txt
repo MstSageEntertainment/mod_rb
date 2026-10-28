@@ -1,0 +1,82 @@
+cmake_minimum_required(VERSION 3.20)
+project(mod_rb C)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR "In-source builds are not allowed. Configure with - B build.")
+endif()
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(RUBY_ROOT "C:/opt/ruby/current" CACHE PATH "Ruby install prefix")
+
+if(WIN32)
+  find_program(RUBY_EXECUTABLE NAMES ruby
+               HINTS "${RUBY_ROOT}/bin" NO_DEFAULT_PATH REQUIRED)
+else()
+  find_program(RUBY_EXECUTABLE NAMES ruby REQUIRED)
+endif()
+
+function(ruby_config var key)
+  execute_process(
+    COMMAND ${RUBY_EXECUTABLE} -rrbconfig -e "print RbConfig::CONFIG['${key}']"
+    OUTPUT_VARIABLE _out
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(${var} "${_out}" PARENT_SCOPE)
+endfunction()
+
+ruby_config(RUBY_HDR_DIR      rubyhdrdir)
+ruby_config(RUBY_ARCH_HDR_DIR rubyarchhdrdir)
+ruby_config(RUBY_LIB_DIR      libdir)
+ruby_config(RUBY_VERSION_STR  ruby_version)
+
+message(STATUS "Ruby ${RUBY_VERSION_STR} headers: ${RUBY_HDR_DIR}")
+
+add_library(mod_rb MODULE src/mod_rb.c)
+
+set_target_properties(mod_rb PROPERTIES
+    PREFIX      ""
+    OUTPUT_NAME "mod_rb"
+    SUFFIX      ".so")
+
+target_include_directories(mod_rb PRIVATE
+    "${RUBY_HDR_DIR}" "${RUBY_ARCH_HDR_DIR}")
+
+if(WIN32)
+  set(HTTPD_ROOT "C:/opt/httpd/current" CACHE PATH "Apache httpd install prefix")
+
+  ruby_config(RUBY_IMPLIB LIBRUBY)
+
+  target_include_directories(mod_rb PRIVATE "${HTTPD_ROOT}/include")
+  target_link_directories(mod_rb PRIVATE "${HTTPD_ROOT}/lib")
+  target_link_libraries(mod_rb PRIVATE
+      libhttpd.lib libapr-1.lib libaprutil-1.lib
+      "${RUBY_LIB_DIR}/${RUBY_IMPLIB}")
+
+  install(TARGETS mod_rb LIBRARY DESTINATION "${HTTPD_ROOT}/modules")
+else()
+  find_program(APXS_EXECUTABLE NAMES apxs apxs2 REQUIRED)
+
+  execute_process(COMMAND ${APXS_EXECUTABLE} -q INCLUDEDIR
+                  OUTPUT_VARIABLE HTTPD_INCLUDEDIR
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND ${APXS_EXECUTABLE} -q APR_INCLUDEDIR
+                  OUTPUT_VARIABLE APR_INCLUDEDIR
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND ${APXS_EXECUTABLE} -q LIBEXECDIR
+                  OUPUT_VARIABLE HTTPD_LIBEXECDIR
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+
+  ruby_config(RUBY_LIBARG LIBRUBYARG_SHARED)
+  separate_arguments(RUBY_LIBARG NATIVE_COMMAND "${RUBY_LIBARG}")
+
+  target_include_directories(mod_rb PRIVATE
+      "${HTTPD_INCLUDEDIR}" "${APR_INCLUDEDIR}")
+  target_link_options(mod_rb PRIVATE ${RUBY_LIBARG})
+
+  install(TARGETS mod_rb LIBRARY DESTINATION "${HTTPD_LIBEXECDIR}")
+endif()

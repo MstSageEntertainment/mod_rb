@@ -17,11 +17,15 @@
 #include "http_config.h"
 #include "http_log.h"
 #include "http_protocol.h"
+#include "http_core.h"
 #include "apr_strings.h"
+#include "apr_lib.h"
 #include "apr_thread_proc.h"
 #include "apr_thread_mutex.h"
 #include "apr_thread_cond.h"
 #include "apr_queue.h"
+#include "util_filter.h"
+#include "apr_buckets.h"
 
 /* Forward Declarations */
 module AP_MODULE_DECLARE_DATA rb_module;
@@ -112,6 +116,9 @@ typedef struct {
     const char *result;
     apr_size_t len;
     int status;
+    request_rec *r;
+    const char *body;
+    apr_size_t body_len;
 } modrb_req_t;
 
 static VALUE modrb_full_message(VALUE err) {
@@ -150,10 +157,64 @@ static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, out)) {
     return Qnil;
 }
 
+static void modrb_env_set(VALUE env, const char *key, const char *val) {
+    rb_hash_aset(env, rb_str_new_cstr(key), rb_str_new_cstr(val ? val : ""));
+}
+
+static void modrb_env_headers(VALUE env, request_rec *r) {
+    const apr_array_header_t *arr = apr_table_elts(r->headers_in);
+    const apr_table_entry_t *e = (const apr_table_entry_t *)arr->elts;
+    int i;
+
+    for (i = 0; i < arr->nelts; i++) {
+        char *key;
+        char *p;
+
+        if (strcasecmp(e[i].key, "Content-Type") == 0) {
+            modrb_env_set(env, "CONTENT_TYPE", e[i].val);
+            continue;
+        }
+
+        if (strcasecmp(e[i].key, "Content-Length") == 0) {
+            modrb_env_set(env, "CONTENT_LENGTH", e[i].val);
+            continue;
+        }
+
+        key = apr_pstrcat(r->pool, "HTTP_", e[i].key, NULL);
+
+        for (p = key + 5; *p != '\0'; p++) {
+            *p = (*p == '-') ? '_' : (char)apr_toupper(*p);
+        }
+
+        modrb_env_set(env, key, e[i].val);
+    }
+}
+
 static VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    request_rec *r = ctx->req->r;
     VALUE env = rb_hash_new();
     VALUE triple, body, out;
+
+    modrb_env_set(env, "REQUEST_METHOD", r->method);
+    modrb_env_set(env, "SCRIPT_NAME", "");
+    modrb_env_set(env, "PATH_INFO", r->uri);
+    modrb_env_set(env, "QUERY_STRING", r->args);
+    modrb_env_set(env, "SERVER_NAME", ap_get_server_name(r));
+    modrb_env_set(env, "SERVER_PORT",
+                  apr_psprintf(r->pool, "%u", ap_get_server_port(r)));
+    modrb_env_set(env, "SERVER_PROTOCOL", r->protocol);
+    modrb_env_set(env, "REMOTE_ADDR", r->useragent_ip);
+    modrb_env_set(env, "rack.url_scheme", ap_http_scheme(r));
+
+    modrb_env_headers(env, r);
+
+    rb_hash_aset(env, rb_str_new_cstr("rack.errors"), rb_gv_get("$stderr"));
+    rb_hash_aset(env, rb_str_new_cstr("rack.input"),
+                 rb_funcall(rb_const_get(rb_cObject, rb_intern("StringIO")),
+                            rb_intern("new"), 1,
+                            rb_str_new(ctx->req->body ? ctx->req->body : "",
+                                       ctx->req->body_len)));
 
     triple = rb_funcall(ctx->vm->app, rb_intern("call"), 1, env);
 
@@ -214,7 +275,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         {
             int state = 0;
 
-            rb_eval_string_protect("Signal.trap('INT', 'DEFAULT')\n"
+            rb_eval_string_protect("require 'stringio'\n"
+                                   "Signal.trap('INT', 'DEFAULT')\n"
                                    "Signal.trap('TERM', 'DEFAULT')\n",
                                    &state);
 
@@ -346,6 +408,49 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     apr_pool_cleanup_register(p, vm, modrb_vm_stop, apr_pool_cleanup_null);
 }
 
+static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {
+    apr_bucket_brigade *bb;
+    apr_bucket_brigade *all;
+    apr_status_t rv;
+    char *data;
+    int seen_eos = 0;
+
+    bb = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+    all = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+
+    while (!seen_eos) {
+        apr_bucket *b;
+
+        rv = ap_get_brigade(r->input_filters, bb, AP_MODE_READBYTES,
+                            APR_BLOCK_READ, 8192);
+
+        if (rv != APR_SUCCESS) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
+                          "mod_rb: error reading request body");
+            return HTTP_BAD_REQUEST;
+        }
+
+        for (b = APR_BRIGADE_FIRST(bb); b != APR_BRIGADE_SENTINEL(bb);
+             b = APR_BUCKET_NEXT(b)) {
+            if (APR_BUCKET_IS_EOS(b)) {
+                seen_eos = 1;
+                break;
+            }
+        }
+
+        APR_BRIGADE_CONCAT(all, bb);
+    }
+
+    rv = apr_brigade_pflatten(all, &data, len, r->pool);
+
+    if (rv != APR_SUCCESS) {
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    *body = data;
+    return OK;
+}
+
 static int modrb_handler(request_rec *r) {
     modrb_req_t *req;
     apr_status_t rv;
@@ -361,6 +466,16 @@ static int modrb_handler(request_rec *r) {
 
     req = apr_pcalloc(r->pool, sizeof(*req));
     req->pool = r->pool;
+    req->r = r;
+
+    {
+
+        int rc = modrb_read_body(r, &req->body, &req->body_len);
+
+        if (rc != OK) {
+            return rc;
+        }
+    }
 
     apr_thread_mutex_create(&req->mutex, APR_THREAD_MUTEX_DEFAULT, r->pool);
     apr_thread_cond_create(&req->cond, r->pool);

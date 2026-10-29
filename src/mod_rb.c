@@ -5,15 +5,13 @@
  * unguarded; APR's apr_want.h guards its identical definition behind
  * APR_IOVEC_DEFINED, so Ruby goes first and we tell APR to stand down.
  */
-#include "ruby/internal/core/rstring.h"
-#include "ruby/internal/error.h"
-#include "ruby/internal/eval.h"
-#include "ruby/internal/interpreter.h"
-#include "ruby/internal/value_type.h"
 #include <ruby.h>
 #include <ruby/version.h>
 
 #define APR_IOVEC_DEFINED 1
+
+#undef strcasecmp
+#undef strncasecmp
 
 #include "httpd.h"
 #include "http_config.h"
@@ -24,6 +22,9 @@
 #include "apr_thread_mutex.h"
 #include "apr_thread_cond.h"
 #include "apr_queue.h"
+
+/* Forward Declarations */
+module AP_MODULE_DECLARE_DATA rb_module;
 
 #ifdef WIN32
 /*
@@ -57,6 +58,38 @@ static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
 #endif
 
 typedef struct {
+    const char *app_path;
+} modrb_srv_cfg_t;
+
+static void *modrb_create_srv_cfg(apr_pool_t *p, server_rec *s) {
+    return apr_pcalloc(p, sizeof(modrb_srv_cfg_t));
+}
+
+static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
+                                 const char *path) {
+    modrb_srv_cfg_t *cfg;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+
+    cfg->app_path = ap_server_root_relative(cmd->pool, path);
+    if (cfg->app_path == NULL) {
+        return apr_pstrcat(cmd->pool, "RubyApp: invalid path ", path, NULL);
+    }
+
+    return NULL;
+}
+
+static const command_rec modrb_cmds[] = {
+    AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, GLOBAL_ONLY,
+                  "Path to a Ruby file that evaluates to a Rack application"),
+    {NULL}};
+
+typedef struct {
     apr_thread_t *thread;
     apr_thread_mutex_t *mutex;
     apr_thread_cond_t *cond;
@@ -64,6 +97,8 @@ typedef struct {
     int shutdown;
     server_rec *s;
     apr_queue_t *queue;
+    const char *app_path;
+    VALUE app;
 } modrb_vm_t;
 
 static modrb_vm_t *modrb_vm = NULL;
@@ -75,7 +110,71 @@ typedef struct {
     int done;
     int failed;
     const char *result;
+    apr_size_t len;
+    int status;
 } modrb_req_t;
+
+static VALUE modrb_full_message(VALUE err) {
+    return rb_funcall(err, rb_intern("full_message"), 0);
+}
+
+static void modrb_log_exception(server_rec *s, const char *what) {
+    int state = 0;
+    VALUE err = rb_errinfo();
+    VALUE msg = rb_protect(modrb_full_message, err, &state);
+
+    ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "mod_rb: %s: %s", what,
+                 (state || !RB_TYPE_P(msg, T_STRING))
+                     ? "(could not format exception)"
+                     : RSTRING_PTR(msg));
+    rb_set_errinfo(Qnil);
+}
+
+static VALUE modrb_load_app(VALUE arg) {
+    const char *path = (const char *)arg;
+    VALUE src =
+        rb_funcall(rb_cFile, rb_intern("read"), 1, rb_str_new_cstr(path));
+
+    return rb_funcall(Qnil, rb_intern("eval"), 4, src,
+                      rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")),
+                      rb_str_new_cstr(path), INT2FIX(1));
+}
+
+typedef struct {
+    modrb_vm_t *vm;
+    modrb_req_t *req;
+} modrb_call_ctx_t;
+
+static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, out)) {
+    rb_str_append(out, rb_obj_as_string(chunk));
+    return Qnil;
+}
+
+static VALUE modrb_call_app(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    VALUE env = rb_hash_new();
+    VALUE triple, body, out;
+
+    triple = rb_funcall(ctx->vm->app, rb_intern("call"), 1, env);
+
+    if (!RB_TYPE_P(triple, T_ARRAY) || RARRAY_LEN(triple) != 3) {
+        rb_raise(rb_eTypeError, "Rack app must return a 3-element array");
+    }
+
+    ctx->req->status =
+        NUM2INT(rb_funcall(rb_ary_entry(triple, 0), rb_intern("to_i"), 0));
+
+    body = rb_ary_entry(triple, 2);
+    out = rb_str_new_cstr("");
+
+    rb_block_call(body, rb_intern("each"), 0, NULL, modrb_body_chunk, out);
+
+    if (rb_respond_to(body, rb_intern("close"))) {
+        rb_funcall(body, rb_intern("close"), 0);
+    }
+
+    return out;
+}
 
 static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
     modrb_vm_t *vm = data;
@@ -89,7 +188,28 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         RUBY_INIT_STACK;
 
         ruby_init();
-        ruby_init_loadpath();
+
+        {
+            static char *opt_argv[] = {"mod_rb", "-e", "", NULL};
+            int opt_argc = 3;
+            void *node = ruby_options(opt_argc, opt_argv);
+            int state = 0;
+
+            if (!ruby_executable_node(node, &state)) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                             "mod_rb: ruby_options returned no executable node"
+                             " (state %d)",
+                             state);
+            } else {
+                state = ruby_exec_node(node);
+
+                if (state) {
+                    ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                                 "mod_rb: ruby startup failed (state %d)",
+                                 state);
+                }
+            }
+        }
 
         {
             int state = 0;
@@ -113,6 +233,29 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s, "mod_rb: %s",
                      ruby_description);
 
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s, "mod_rb: app path: %s",
+                     vm->app_path ? vm->app_path : "(none)");
+        if (vm->app_path == NULL) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                         "mod_rb: no RubyApp configured");
+        } else {
+            int state = 0;
+            VALUE app = rb_protect(modrb_load_app, (VALUE)vm->app_path, &state);
+
+            if (state) {
+                modrb_log_exception(vm->s, "loading app");
+            } else if (!rb_respond_to(app, rb_intern("call"))) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                             "mod_rb: %s did not evaluate to an object "
+                             "responding to #call",
+                             vm->app_path);
+            } else {
+                vm->app = app;
+                rb_gc_register_address(&vm->app);
+                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                             "mod_rb: loaded app from %s", vm->app_path);
+            }
+        }
         apr_thread_mutex_lock(vm->mutex);
         vm->ready = 1;
         apr_thread_cond_broadcast(vm->cond);
@@ -130,30 +273,24 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             }
             {
                 modrb_req_t *req = item;
+                modrb_call_ctx_t ctx;
                 int state = 0;
                 VALUE v;
 
-                v = rb_eval_string_protect(
-                    "\"hello from Ruby #{RUBY_VERSION}, pid #{Process.pid}\"",
-                    &state);
+                ctx.vm = vm;
+                ctx.req = req;
+
+                v = rb_protect(modrb_call_app, (VALUE)&ctx, &state);
 
                 apr_thread_mutex_lock(req->mutex);
 
                 if (state || !RB_TYPE_P(v, T_STRING)) {
-                    int estate = 0;
-                    VALUE err = rb_errinfo();
-                    VALUE msg = rb_protect(rb_obj_as_string, err, &estate);
-
-                    ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                                 "mod_rb: Ruby error: %s",
-                                 (estate || !RB_TYPE_P(msg, T_STRING))
-                                     ? "(could not format exception)"
-                                     : RSTRING_PTR(msg));
+                    modrb_log_exception(vm->s, "handling request");
                     req->failed = 1;
-                    rb_set_errinfo(Qnil);
                 } else {
-                    req->result = apr_pstrmemdup(req->pool, RSTRING_PTR(v),
-                                                 RSTRING_LEN(v));
+                    req->len = RSTRING_LEN(v);
+                    req->result =
+                        apr_pstrmemdup(req->pool, RSTRING_PTR(v), req->len);
                 }
 
                 req->done = 1;
@@ -194,6 +331,8 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     apr_thread_mutex_create(&vm->mutex, APR_THREAD_MUTEX_DEFAULT, p);
     apr_thread_cond_create(&vm->cond, p);
     apr_queue_create(&vm->queue, 256, p);
+    modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
+    vm->app_path = cfg->app_path;
     apr_thread_create(&vm->thread, NULL, modrb_vm_main, vm, p);
 
     apr_thread_mutex_lock(vm->mutex);
@@ -241,8 +380,10 @@ static int modrb_handler(request_rec *r) {
         return HTTP_INTERNAL_SERVER_ERROR;
     }
 
+    r->status = req->status;
+
     ap_set_content_type(r, "text/plain");
-    ap_rputs(req->result, r);
+    ap_rwrite(req->result, (int)req->len, r);
 
     return OK;
 }
@@ -265,7 +406,7 @@ static void modrb_register_hooks(apr_pool_t *p) {
 AP_DECLARE_MODULE(rb) = {STANDARD20_MODULE_STUFF,
                          NULL, /* per-directory config creator */
                          NULL, /* per-directory config merger */
-                         NULL, /* per-server config creator  */
-                         NULL, /* per-server config merger  */
-                         NULL, /* command table            */
+                         modrb_create_srv_cfg, /* per-server config creator  */
+                         NULL,                 /* per-server config merger  */
+                         modrb_cmds,           /* command table            */
                          modrb_register_hooks};

@@ -36,7 +36,7 @@ ruby_config(RUBY_VERSION_STR  ruby_version)
 
 message(STATUS "Ruby ${RUBY_VERSION_STR} headers: ${RUBY_HDR_DIR}")
 
-add_library(mod_rb MODULE src/mod_rb.c)
+add_library(mod_rb MODULE src/mod_rb.c src/rb_vm.c src/mod_rb.h src/rb_rack.c)
 
 set_target_properties(mod_rb PROPERTIES
     PREFIX      ""

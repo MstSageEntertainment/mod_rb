@@ -1,0 +1,156 @@
+/* mod_rb - the  Rack protocol: request environment, resposne, body. */
+
+#include "mod_rb.h"
+
+APLOG_USE_MODULE(rb);
+
+static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, out)) {
+    rb_str_append(out, rb_obj_as_string(chunk));
+    return Qnil;
+}
+
+static void modrb_env_set(VALUE env, const char *key, const char *val) {
+    rb_hash_aset(env, rb_str_new_cstr(key), rb_str_new_cstr(val ? val : ""));
+}
+
+static void modrb_env_headers(VALUE env, request_rec *r) {
+    const apr_array_header_t *arr = apr_table_elts(r->headers_in);
+    const apr_table_entry_t *e = (const apr_table_entry_t *)arr->elts;
+    int i;
+
+    for (i = 0; i < arr->nelts; i++) {
+        char *key;
+        char *p;
+
+        if (strcasecmp(e[i].key, "Content-Type") == 0) {
+            modrb_env_set(env, "CONTENT_TYPE", e[i].val);
+            continue;
+        }
+
+        if (strcasecmp(e[i].key, "Content-Length") == 0) {
+            modrb_env_set(env, "CONTENT_LENGTH", e[i].val);
+            continue;
+        }
+
+        key = apr_pstrcat(r->pool, "HTTP_", e[i].key, NULL);
+
+        for (p = key + 5; *p != '\0'; p++) {
+            *p = (*p == '-') ? '_' : (char)apr_toupper(*p);
+        }
+
+        modrb_env_set(env, key, e[i].val);
+    }
+}
+
+static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
+    request_rec *r = (request_rec *)arg;
+    VALUE skey = rb_obj_as_string(key);
+    VALUE sval = rb_obj_as_string(val);
+    const char *name;
+    char *copy;
+    char *last = NULL;
+    char *line;
+
+    name = apr_pstrmemdup(r->pool, RSTRING_PTR(skey), RSTRING_LEN(skey));
+    copy = apr_pstrmemdup(r->pool, RSTRING_PTR(sval), RSTRING_LEN(sval));
+
+    if (strcasecmp(name, "content-length") == 0) {
+        return ST_CONTINUE;
+    }
+
+    for (line = apr_strtok(copy, "\n", &last); line != NULL;
+         line = apr_strtok(NULL, "\n", &last)) {
+        if (strcasecmp(name, "content-type") == 0) {
+            ap_set_content_type(r, apr_pstrdup(r->pool, line));
+        } else {
+            apr_table_add(r->headers_out, name, line);
+        }
+    }
+
+    return ST_CONTINUE;
+}
+
+static void modrb_env_path(VALUE env, request_rec *r) {
+    modrb_dir_cfg_t *cfg;
+    const char *mount = NULL;
+    apr_size_t n;
+
+    cfg = ap_get_module_config(r->per_dir_config, &rb_module);
+
+    if (cfg != NULL) {
+        mount = cfg->mount;
+    }
+
+    if (mount == NULL) {
+        modrb_env_set(env, "SCRIPT_NAME", "");
+        modrb_env_set(env, "PATH_INFO", r->uri);
+        return;
+    }
+
+    n = strlen(mount);
+
+    if (strncmp(r->uri, mount, n) != 0) {
+        modrb_env_set(env, "SCRIPT_NAME", "");
+        modrb_env_set(env, "PATH_INFO", r->uri);
+        return;
+    }
+
+    modrb_env_set(env, "SCRIPT_NAME", mount);
+    modrb_env_set(env, "PATH_INFO", r->uri + n);
+}
+
+VALUE modrb_call_app(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    request_rec *r = ctx->req->r;
+    VALUE env = rb_hash_new();
+    VALUE triple, body, out;
+
+    modrb_env_set(env, "REQUEST_METHOD", r->method);
+    modrb_env_path(env, r);
+    modrb_env_set(env, "QUERY_STRING", r->args);
+    modrb_env_set(env, "SERVER_NAME", ap_get_server_name(r));
+    modrb_env_set(env, "SERVER_PORT",
+                  apr_psprintf(r->pool, "%u", ap_get_server_port(r)));
+    modrb_env_set(env, "SERVER_PROTOCOL", r->protocol);
+    modrb_env_set(env, "REMOTE_ADDR", r->useragent_ip);
+    modrb_env_set(env, "rack.url_scheme", ap_http_scheme(r));
+
+    modrb_env_headers(env, r);
+
+    rb_hash_aset(env, rb_str_new_cstr("rack.errors"), rb_gv_get("$stderr"));
+    rb_hash_aset(env, rb_str_new_cstr("rack.input"),
+                 rb_funcall(rb_const_get(rb_cObject, rb_intern("StringIO")),
+                            rb_intern("new"), 1,
+                            rb_str_new(ctx->req->body ? ctx->req->body : "",
+                                       ctx->req->body_len)));
+
+    triple = rb_funcall(ctx->vm->app, rb_intern("call"), 1, env);
+
+    if (!RB_TYPE_P(triple, T_ARRAY) || RARRAY_LEN(triple) != 3) {
+        rb_raise(rb_eTypeError, "Rack pp must return a 3-element array");
+    }
+
+    ctx->req->status =
+        NUM2INT(rb_funcall(rb_ary_entry(triple, 0), rb_intern("to_i"), 0));
+
+    {
+        VALUE headers = rb_ary_entry(triple, 1);
+
+        if (!RB_TYPE_P(headers, T_HASH)) {
+            rb_raise(rb_eTypeError, "Rack headers  must be a Hash");
+        }
+
+        rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
+    }
+
+    body = rb_ary_entry(triple, 2);
+    out = rb_str_new_cstr("");
+
+    rb_block_call(body, rb_intern("each"), 0, NULL, modrb_body_chunk, out);
+
+    if (rb_respond_to(body, rb_intern("close"))) {
+        rb_funcall(body, rb_intern("close"), 0);
+    }
+
+    return out;
+}

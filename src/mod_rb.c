@@ -67,6 +67,40 @@ typedef struct {
     const char *app_path;
 } modrb_srv_cfg_t;
 
+typedef struct {
+    const char *mount;
+    int enabled;
+} modrb_dir_cfg_t;
+
+static void *modrb_create_dir_cfg(apr_pool_t *p, char *dir) {
+    modrb_dir_cfg_t *cfg = apr_pcalloc(p, sizeof(*cfg));
+    cfg->enabled = -1;
+
+    if (dir != NULL && dir[0] == '/' && dir[1] != '\0') {
+        char *mount = apr_pstrdup(p, dir);
+        apr_size_t n = strlen(mount);
+
+        while (n > 1 && mount[n - 1] == '/') {
+            mount[--n] = '\0';
+        }
+
+        cfg->mount = mount;
+    }
+
+    return cfg;
+}
+
+static void *modrb_merge_dir_cfg(apr_pool_t *p, void *basev, void *addv) {
+    modrb_dir_cfg_t *base = basev;
+    modrb_dir_cfg_t *add = addv;
+    modrb_dir_cfg_t *merged = apr_pcalloc(p, sizeof(*merged));
+
+    merged->mount = add->mount != NULL ? add->mount : base->mount;
+    merged->enabled = add->enabled != -1 ? add->enabled : base->enabled;
+
+    return merged;
+}
+
 static void *modrb_create_srv_cfg(apr_pool_t *p, server_rec *s) {
     return apr_pcalloc(p, sizeof(modrb_srv_cfg_t));
 }
@@ -90,7 +124,17 @@ static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+static const char *modrb_set_handler(cmd_parms *cmd, void *dcfg, int flag) {
+    modrb_dir_cfg_t *cfg = dcfg;
+
+    cfg->enabled = flag ? 1 : 0;
+
+    return NULL;
+}
+
 static const command_rec modrb_cmds[] = {
+    AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
+                 "On to serve this location with the Ruby application"),
     AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, GLOBAL_ONLY,
                   "Path to a Ruby file that evaluates to a Rack application"),
     {NULL}};
@@ -220,6 +264,35 @@ static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
     return ST_CONTINUE;
 }
 
+static void modrb_env_path(VALUE env, request_rec *r) {
+    modrb_dir_cfg_t *cfg;
+    const char *mount = NULL;
+    apr_size_t n;
+
+    cfg = ap_get_module_config(r->per_dir_config, &rb_module);
+
+    if (cfg != NULL) {
+        mount = cfg->mount;
+    }
+
+    if (mount == NULL) {
+        modrb_env_set(env, "SCRIPT_NAME", "");
+        modrb_env_set(env, "PATH_INFO", r->uri);
+        return;
+    }
+
+    n = strlen(mount);
+
+    if (strncmp(r->uri, mount, n) != 0) {
+        modrb_env_set(env, "SCRIPT_NAME", "");
+        modrb_env_set(env, "PATH_INFO", r->uri);
+        return;
+    }
+
+    modrb_env_set(env, "SCRIPT_NAME", mount);
+    modrb_env_set(env, "PATH_INFO", r->uri + n);
+}
+
 static VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
@@ -227,8 +300,7 @@ static VALUE modrb_call_app(VALUE arg) {
     VALUE triple, body, out;
 
     modrb_env_set(env, "REQUEST_METHOD", r->method);
-    modrb_env_set(env, "SCRIPT_NAME", "");
-    modrb_env_set(env, "PATH_INFO", r->uri);
+    modrb_env_path(env, r);
     modrb_env_set(env, "QUERY_STRING", r->args);
     modrb_env_set(env, "SERVER_NAME", ap_get_server_name(r));
     modrb_env_set(env, "SERVER_PORT",
@@ -495,7 +567,8 @@ static int modrb_handler(request_rec *r) {
     modrb_req_t *req;
     apr_status_t rv;
 
-    if (r->handler == NULL || strcmp(r->handler, "ruby-test") != 0) {
+    modrb_dir_cfg_t *dcfg = ap_get_module_config(r->per_dir_config, &rb_module);
+    if (dcfg == NULL || dcfg->enabled != 1) {
         return DECLINED;
     }
 
@@ -557,10 +630,11 @@ static void modrb_register_hooks(apr_pool_t *p) {
     ap_hook_handler(modrb_handler, NULL, NULL, APR_HOOK_MIDDLE);
 }
 
-AP_DECLARE_MODULE(rb) = {STANDARD20_MODULE_STUFF,
-                         NULL, /* per-directory config creator */
-                         NULL, /* per-directory config merger */
-                         modrb_create_srv_cfg, /* per-server config creator  */
-                         NULL,                 /* per-server config merger  */
-                         modrb_cmds,           /* command table            */
-                         modrb_register_hooks};
+AP_DECLARE_MODULE(rb) = {
+    STANDARD20_MODULE_STUFF,
+    modrb_create_dir_cfg, /* per-directory config creator */
+    modrb_merge_dir_cfg,  /* per-directory config merger */
+    modrb_create_srv_cfg, /* per-server config creator  */
+    NULL,                 /* per-server config merger  */
+    modrb_cmds,           /* command table            */
+    modrb_register_hooks};

@@ -5,6 +5,8 @@
  * unguarded; APR's apr_want.h guards its identical definition behind
  * APR_IOVEC_DEFINED, so Ruby goes first and we tell APR to stand down.
  */
+#include "ruby/internal/core/rstring.h"
+#include "ruby/win32.h"
 #include <ruby.h>
 #include <ruby/version.h>
 
@@ -190,6 +192,34 @@ static void modrb_env_headers(VALUE env, request_rec *r) {
     }
 }
 
+static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
+    request_rec *r = (request_rec *)arg;
+    VALUE skey = rb_obj_as_string(key);
+    VALUE sval = rb_obj_as_string(val);
+    const char *name;
+    char *copy;
+    char *last = NULL;
+    char *line;
+
+    name = apr_pstrmemdup(r->pool, RSTRING_PTR(skey), RSTRING_LEN(skey));
+    copy = apr_pstrmemdup(r->pool, RSTRING_PTR(sval), RSTRING_LEN(sval));
+
+    if (strcasecmp(name, "content-length") == 0) {
+        return ST_CONTINUE;
+    }
+
+    for (line = apr_strtok(copy, "\n", &last); line != NULL;
+         line = apr_strtok(NULL, "\n", &last)) {
+        if (strcasecmp(name, "content-type") == 0) {
+            ap_set_content_type(r, apr_pstrdup(r->pool, line));
+        } else {
+            apr_table_add(r->headers_out, name, line);
+        }
+    }
+
+    return ST_CONTINUE;
+}
+
 static VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
@@ -224,6 +254,16 @@ static VALUE modrb_call_app(VALUE arg) {
 
     ctx->req->status =
         NUM2INT(rb_funcall(rb_ary_entry(triple, 0), rb_intern("to_i"), 0));
+
+    {
+        VALUE headers = rb_ary_entry(triple, 1);
+
+        if (!RB_TYPE_P(headers, T_HASH)) {
+            rb_raise(rb_eTypeError, "Rack headers must be a Hash");
+        }
+
+        rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
+    }
 
     body = rb_ary_entry(triple, 2);
     out = rb_str_new_cstr("");
@@ -497,7 +537,6 @@ static int modrb_handler(request_rec *r) {
 
     r->status = req->status;
 
-    ap_set_content_type(r, "text/plain");
     ap_rwrite(req->result, (int)req->len, r);
 
     return OK;

@@ -13,6 +13,18 @@ static void modrb_env_set(VALUE env, const char *key, const char *val) {
     rb_hash_aset(env, rb_str_new_cstr(key), rb_str_new_cstr(val ? val : ""));
 }
 
+/*
+ * Duplicate request headers need no folding here: httpd already ran
+ * apr_table_compress(r->headers_in, APR_OVERLAP_TABLES_MERGE) per RFC 2616
+ * 4.2, so each name appears once with its values joined by ", ".
+ *
+ * Cookie is the exception that proves the rule -- it wants "; " -- but that 
+ * belongs where the split is still visible. mod_http2 joins split cookie
+ * fields correctly before headers_in, and RFC 6265 5.4 forbids an HTTP/1.1
+ * client from sending more than on Cookie header. From here a merged value
+ * and a single one are the same bytes, so rewriting ", " would corrupt cookie
+ * values containing a comma-space on every request.
+ */
 static void modrb_env_headers(VALUE env, request_rec *r) {
     const apr_array_header_t *arr = apr_table_elts(r->headers_in);
     const apr_table_entry_t *e = (const apr_table_entry_t *)arr->elts;

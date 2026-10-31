@@ -102,6 +102,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             int state = 0;
 
             rb_eval_string_protect("require 'stringio'\n"
+                                   "require 'timeout'\n"
                                    "Signal.trap('INT', 'DEFAULT')\n"
                                    "Signal.trap('TERM', 'DEFAULT')\n",
                                    &state);

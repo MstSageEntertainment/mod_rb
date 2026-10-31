@@ -5,6 +5,7 @@
 static void *modrb_create_dir_cfg(apr_pool_t *p, char *dir) {
     modrb_dir_cfg_t *cfg = apr_pcalloc(p, sizeof(*cfg));
     cfg->enabled = -1;
+    cfg->timeout = -1;
 
     if (dir != NULL && dir[0] == '/' && dir[1] != '\0') {
         char *mount = apr_pstrdup(p, dir);
@@ -27,6 +28,7 @@ static void *modrb_merge_dir_cfg(apr_pool_t *p, void *basev, void *addv) {
 
     merged->mount = add->mount != NULL ? add->mount : base->mount;
     merged->enabled = add->enabled != -1 ? add->enabled : base->enabled;
+    merged->timeout = add->timeout >= 0 ? add->timeout : base->timeout;
 
     return merged;
 }
@@ -62,9 +64,26 @@ static const char *modrb_set_handler(cmd_parms *cmd, void *dcfg, int flag) {
     return NULL;
 }
 
+static const char *modrb_set_timeout(cmd_parms *cmd, void *dcfg,
+                                     const char *arg) {
+    modrb_dir_cfg_t *cfg = dcfg;
+    char *end;
+    long n = strtol(arg, &end, 10);
+
+    if (*end != '\0' || n < 0 || n > 86400) {
+        return "RubyTimeout: expected a whole number of seconds, 0 to disable";
+    }
+
+    cfg->timeout = (int)n;
+
+    return NULL;
+}
+
 static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
+    AP_INIT_TAKE1("RubyTimeout", modrb_set_timeout, NULL, ACCESS_CONF,
+                  "Seconds to allow the application per request, 0 to disable"),
     AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, GLOBAL_ONLY,
                   "Path to a Ruby file that evaluates to a Rack application"),
     {NULL}};

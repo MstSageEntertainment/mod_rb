@@ -43,6 +43,7 @@ typedef struct {
 typedef struct {
     const char *mount;
     int enabled;
+    int timeout;
 } modrb_dir_cfg_t;
 
 typedef struct {
@@ -74,6 +75,7 @@ typedef struct {
 typedef struct {
     modrb_vm_t *vm;
     modrb_req_t *req;
+    VALUE env;
 } modrb_call_ctx_t;
 
 /* rb_vm.c */

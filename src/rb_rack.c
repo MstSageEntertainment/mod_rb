@@ -164,6 +164,14 @@ void modrb_rack_init(void) {
     rb_gc_register_address(&modrb_errors_class);
 }
 
+#define MODRB_TIMEOUT_DEFAULT 30
+
+static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
+  modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
+
+  return rb_funcall(ctx->vm->app, rb_intern("call"), 1, ctx->env);
+}
+
 VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
@@ -191,7 +199,26 @@ VALUE modrb_call_app(VALUE arg) {
                             rb_str_new(ctx->req->body ? ctx->req->body : "",
                                        ctx->req->body_len)));
 
-    triple = rb_funcall(ctx->vm->app, rb_intern("call"), 1, env);
+    {
+        modrb_dir_cfg_t *dcfg =
+            ap_get_module_config(r->per_dir_config, &rb_module);
+
+        int secs = (dcfg != NULL && dcfg->timeout >= 0) ? dcfg->timeout
+                                                        : MODRB_TIMEOUT_DEFAULT;
+
+        if (secs > 0) {
+            VALUE args[1];
+
+            ctx->env = env;
+            args[0] = INT2NUM(secs);
+
+            triple = rb_block_call(
+                rb_const_get(rb_cObject, rb_intern("Timeout")),
+                rb_intern("timeout"), 1, args, modrb_call_block, (VALUE)ctx);
+        } else {
+            triple = rb_funcall(ctx->vm->app, rb_intern("call"), 1, env);
+        }
+    }
 
     if (!RB_TYPE_P(triple, T_ARRAY) || RARRAY_LEN(triple) != 3) {
         rb_raise(rb_eTypeError, "Rack pp must return a 3-element array");

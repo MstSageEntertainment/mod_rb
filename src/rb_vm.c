@@ -54,10 +54,13 @@ void modrb_log_exception(server_rec *s, const char *what) {
 }
 
 static VALUE modrb_load_app(VALUE arg) {
-  const char *path = (const char *)arg;
-  VALUE src = rb_funcall(rb_cFile, rb_intern("read"), 1, rb_str_new_cstr(path));
+    const char *path = (const char *)arg;
+    VALUE src =
+        rb_funcall(rb_cFile, rb_intern("read"), 1, rb_str_new_cstr(path));
 
-  return rb_funcall(Qnil, rb_intern("eval"), 4, src, rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")), rb_str_new_cstr(path), INT2FIX(1));
+    return rb_funcall(Qnil, rb_intern("eval"), 4, src,
+                      rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")),
+                      rb_str_new_cstr(path), INT2FIX(1));
 }
 
 static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
@@ -110,6 +113,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                 rb_set_errinfo(Qnil);
             }
         }
+        modrb_rack_init();
 #ifdef WIN32
         SetConsoleCtrlHandler(modrb_console_handler, TRUE);
 #endif /* ifdef WIN32 */

@@ -83,5 +83,6 @@ void modrb_log_exception(server_rec *s, const char *what);
 
 /* rb_rack.c */
 VALUE modrb_call_app(VALUE arg);
+void modrb_rack_init(void);
 
 #endif

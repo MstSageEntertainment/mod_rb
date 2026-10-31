@@ -99,6 +99,71 @@ static void modrb_env_path(VALUE env, request_rec *r) {
     modrb_env_set(env, "PATH_INFO", r->uri + n);
 }
 
+static VALUE modrb_errors_class;
+
+static const rb_data_type_t modrb_errors_type = {
+    "mod_rb/errors",
+    {NULL, NULL, NULL},
+    NULL,
+    NULL,
+    RUBY_TYPED_FREE_IMMEDIATELY,
+};
+
+static request_rec *modrb_errors_req(VALUE self) {
+    request_rec *r;
+
+    TypedData_Get_Struct(self, request_rec, &modrb_errors_type, r);
+
+    return r;
+}
+
+static void modrb_errors_log(request_rec *r, VALUE str) {
+    VALUE s = rb_obj_as_string(str);
+    char *msg = apr_pstrmemdup(r->pool, RSTRING_PTR(s), RSTRING_LEN(s));
+    apr_size_t n = strlen(msg);
+
+    while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == 'r')) {
+        msg[--n] = '\0';
+    }
+
+    if (n > 0) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, "%s", msg);
+    }
+}
+
+static VALUE modrb_errors_write(VALUE self, VALUE str) {
+    VALUE s = rb_obj_as_string(str);
+
+    modrb_errors_log(modrb_errors_req(self), s);
+
+    return LONG2NUM(RSTRING_LEN(s));
+}
+
+static VALUE modrb_errors_puts(int argc, VALUE *argv, VALUE self) {
+    request_rec *r = modrb_errors_req(self);
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        modrb_errors_log(r, argv[i]);
+    }
+
+    return Qnil;
+}
+
+static VALUE modrb_errors_flush(VALUE self) { return self; }
+
+void modrb_rack_init(void) {
+    VALUE mod = rb_define_module("ModRb");
+
+    modrb_errors_class = rb_define_class_under(mod, "Errors", rb_cObject);
+
+    rb_undef_alloc_func(modrb_errors_class);
+    rb_define_method(modrb_errors_class, "write", modrb_errors_write, 1);
+    rb_define_method(modrb_errors_class, "puts", modrb_errors_puts, -1);
+    rb_define_method(modrb_errors_class, "flush", modrb_errors_flush, 0);
+    rb_gc_register_address(&modrb_errors_class);
+}
+
 VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
@@ -117,7 +182,9 @@ VALUE modrb_call_app(VALUE arg) {
 
     modrb_env_headers(env, r);
 
-    rb_hash_aset(env, rb_str_new_cstr("rack.errors"), rb_gv_get("$stderr"));
+    rb_hash_aset(
+        env, rb_str_new_cstr("rack.errors"),
+        TypedData_Wrap_Struct(modrb_errors_class, &modrb_errors_type, r));
     rb_hash_aset(env, rb_str_new_cstr("rack.input"),
                  rb_funcall(rb_const_get(rb_cObject, rb_intern("StringIO")),
                             rb_intern("new"), 1,

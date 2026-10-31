@@ -150,6 +150,8 @@ static int modrb_handler(request_rec *r) {
     req->pool = r->pool;
     req->r = r;
 
+    req->queued = apr_time_now();
+
     {
 
         int rc = modrb_read_body(r, &req->body, &req->body_len);
@@ -174,7 +176,7 @@ static int modrb_handler(request_rec *r) {
     apr_thread_mutex_unlock(req->mutex);
 
     if (req->failed) {
-        return HTTP_INTERNAL_SERVER_ERROR;
+        return req->status != 0 ? req->status : HTTP_INTERNAL_SERVER_ERROR;
     }
 
     r->status = req->status;

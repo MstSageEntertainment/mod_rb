@@ -70,6 +70,7 @@ typedef struct {
     const char *body;
     apr_size_t body_len;
     int status;
+    apr_time_t queued;
 } modrb_req_t;
 
 typedef struct {

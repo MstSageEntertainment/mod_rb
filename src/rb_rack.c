@@ -18,7 +18,7 @@ static void modrb_env_set(VALUE env, const char *key, const char *val) {
  * apr_table_compress(r->headers_in, APR_OVERLAP_TABLES_MERGE) per RFC 2616
  * 4.2, so each name appears once with its values joined by ", ".
  *
- * Cookie is the exception that proves the rule -- it wants "; " -- but that 
+ * Cookie is the exception that proves the rule -- it wants "; " -- but that
  * belongs where the split is still visible. mod_http2 joins split cookie
  * fields correctly before headers_in, and RFC 6265 5.4 forbids an HTTP/1.1
  * client from sending more than on Cookie header. From here a merged value
@@ -179,9 +179,9 @@ void modrb_rack_init(void) {
 #define MODRB_TIMEOUT_DEFAULT 30
 
 static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
-  modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
 
-  return rb_funcall(ctx->vm->app, rb_intern("call"), 1, ctx->env);
+    return rb_funcall(ctx->vm->app, rb_intern("call"), 1, ctx->env);
 }
 
 VALUE modrb_call_app(VALUE arg) {
@@ -218,11 +218,22 @@ VALUE modrb_call_app(VALUE arg) {
         int secs = (dcfg != NULL && dcfg->timeout >= 0) ? dcfg->timeout
                                                         : MODRB_TIMEOUT_DEFAULT;
 
+        double spent = (double)(apr_time_now() - ctx->req->queued) /
+                       (double)APR_USEC_PER_SEC;
+        double left = (double)secs - spent;
+
+        if (secs > 0 && left < -0.0) {
+            ctx->req->status = HTTP_SERVICE_UNAVAILABLE;
+            rb_raise(rb_eRuntimeError,
+                     "request budget of %ds exhausted after %.1fs queued", secs,
+                     spent);
+        }
+
         if (secs > 0) {
             VALUE args[1];
 
             ctx->env = env;
-            args[0] = INT2NUM(secs);
+            args[0] = DBL2NUM(left);
 
             triple = rb_block_call(
                 rb_const_get(rb_cObject, rb_intern("Timeout")),

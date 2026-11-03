@@ -79,6 +79,31 @@ static const char *modrb_set_timeout(cmd_parms *cmd, void *dcfg,
     return NULL;
 }
 
+static const char *modrb_set_threads(cmd_parms *cmd, void *dummy,
+                                     const char *arg) {
+    modrb_srv_cfg_t *cfg;
+    char *end;
+    long n;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    n = strtol(arg, &end, 10);
+
+    if (*end != '\0' || n < 1 || n > MODRB_THREADS_MAX) {
+        return apr_psprintf(cmd->pool,
+                            "RubyThreads: expected a whole number from 1 to %d",
+                            MODRB_THREADS_MAX);
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+    cfg->threads = (int)n;
+
+    return NULL;
+}
+
 static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
@@ -86,12 +111,14 @@ static const command_rec modrb_cmds[] = {
                   "Seconds to allow the application per request, 0 to disable"),
     AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, GLOBAL_ONLY,
                   "Path to a Ruby file that evaluates to a Rack application"),
+    AP_INIT_TAKE1("RubyThreads", modrb_set_threads, NULL, RSRC_CONF,
+                  "Number of Ruby worker threads per child, 1 to 256"),
     {NULL}};
 
 static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
 
-    modrb_vm_start(p, s, cfg->app_path);
+    modrb_vm_start(p, s, cfg->app_path, cfg->threads);
 }
 
 static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {

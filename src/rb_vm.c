@@ -1,6 +1,7 @@
 /* mod_rb - Ruby VM thread: startup, request dispatch, shutdown */
 
 #include "mod_rb.h"
+#include "ruby/internal/memory.h"
 
 APLOG_USE_MODULE(rb);
 
@@ -61,6 +62,60 @@ static VALUE modrb_load_app(VALUE arg) {
     return rb_funcall(Qnil, rb_intern("eval"), 4, src,
                       rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")),
                       rb_str_new_cstr(path), INT2FIX(1));
+}
+
+typedef struct {
+    modrb_vm_t *vm;
+    int index;
+} modrb_worker_t;
+
+static void *modrb_queue_pop(void *data) {
+    modrb_worker_t *w = data;
+    void *item = NULL;
+
+    if (apr_queue_pop(w->vm->queue, &item) != APR_SUCCESS) {
+        return NULL;
+    }
+
+    return item;
+}
+
+static VALUE modrb_worker_main(void *data) {
+    modrb_worker_t *w = data;
+    modrb_vm_t *vm = w->vm;
+
+    for (;;) {
+        modrb_req_t *req =
+            rb_thread_call_without_gvl(modrb_queue_pop, w, NULL, NULL);
+        modrb_call_ctx_t ctx;
+        int state = 0;
+        VALUE v;
+
+        if (req == NULL) {
+            break;
+        }
+
+        ctx.vm = vm;
+        ctx.req = req;
+
+        v = rb_protect(modrb_call_app, (VALUE)&ctx, &state);
+
+        apr_thread_mutex_lock(req->mutex);
+
+        if (state || !RB_TYPE_P(v, T_STRING)) {
+            modrb_log_exception(vm->s, "handling request");
+            req->failed = 1;
+        } else {
+            req->len = RSTRING_LEN(v);
+            req->result = apr_pstrmemdup(req->pool, RSTRING_PTR(v), req->len);
+        }
+
+        req->done = 1;
+        apr_thread_cond_broadcast(req->cond);
+        apr_thread_mutex_unlock(req->mutex);
+    }
+
+    return Qnil;
 }
 
 static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
@@ -142,49 +197,37 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                 vm->app = app;
                 rb_gc_register_address(&vm->app);
                 ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                             "mod_r: loaded  app from %s", vm->app_path);
+                             "mod_rb: loaded app from %s", vm->app_path);
             }
         }
-        apr_thread_mutex_lock(vm->mutex);
-        vm->ready = 1;
-        apr_thread_cond_broadcast(vm->cond);
-        apr_thread_mutex_unlock(vm->mutex);
 
-        for (;;) {
-            void *item = NULL;
-            apr_status_t rv = apr_queue_pop(vm->queue, &item);
+        {
+            int n = vm->threads;
+            modrb_worker_t *workers =
+                apr_pcalloc(vm->pool, sizeof(*workers) * n);
+            VALUE list = rb_ary_new_capa(n);
+            int i;
 
-            if (rv == APR_EOF) {
-                break;
+            for (i = 0; i < n; i++) {
+                workers[i].vm = vm;
+                workers[i].index = i;
+                rb_ary_push(list,
+                            rb_thread_create(modrb_worker_main, &workers[i]));
             }
-            if (rv != APR_SUCCESS) {
-                continue;
+
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                         "mod_rb: %d worker threads", n);
+
+            apr_thread_mutex_lock(vm->mutex);
+            vm->ready = 1;
+            apr_thread_cond_broadcast(vm->cond);
+            apr_thread_mutex_unlock(vm->mutex);
+
+            for (i = 0; i < n; i++) {
+                rb_funcall(rb_ary_entry(list, i), rb_intern("join"), 0);
             }
-            {
-                modrb_req_t *req = item;
-                modrb_call_ctx_t ctx;
-                int state = 0;
-                VALUE v;
-                ctx.vm = vm;
-                ctx.req = req;
 
-                v = rb_protect(modrb_call_app, (VALUE)&ctx, &state);
-
-                apr_thread_mutex_lock(req->mutex);
-
-                if (state || !RB_TYPE_P(v, T_STRING)) {
-                    modrb_log_exception(vm->s, "handling request");
-                    req->failed = 1;
-                } else {
-                    req->len = RSTRING_LEN(v);
-                    req->result =
-                        apr_pstrmemdup(req->pool, RSTRING_PTR(v), req->len);
-                }
-
-                req->done = 1;
-                apr_thread_cond_broadcast(req->cond);
-                apr_thread_mutex_unlock(req->mutex);
-            }
+            RB_GC_GUARD(list);
         }
 
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
@@ -211,10 +254,13 @@ static apr_status_t modrb_vm_stop(void *data) {
     return APR_SUCCESS;
 }
 
-void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path) {
+void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
+                    int threads) {
     modrb_vm_t *vm = apr_pcalloc(p, sizeof(*vm));
 
     vm->s = s;
+    vm->pool = p;
+    vm->threads = threads > 0 ? threads : MODRB_THREADS_DEFAULT;
     vm->app_path = app_path;
 
     apr_thread_mutex_create(&vm->mutex, APR_THREAD_MUTEX_DEFAULT, p);

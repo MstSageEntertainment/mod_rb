@@ -14,6 +14,7 @@
  */
 #include <ruby.h>
 #include <ruby/version.h>
+#include <ruby/thread.h>
 
 #define APR_IOVEC_DEFINED 1
 
@@ -36,8 +37,12 @@
 
 extern module AP_MODULE_DECLARE_DATA rb_module;
 
+#define MODRB_THREADS_DEFAULT 4
+#define MODRB_THREADS_MAX 256
+
 typedef struct {
     const char *app_path;
+    int threads;
 } modrb_srv_cfg_t;
 
 typedef struct {
@@ -53,6 +58,8 @@ typedef struct {
     int ready;
     int shutdown;
     server_rec *s;
+    apr_pool_t *pool;
+    int threads;
     apr_queue_t *queue;
     const char *app_path;
     VALUE app;
@@ -80,7 +87,8 @@ typedef struct {
 } modrb_call_ctx_t;
 
 /* rb_vm.c */
-void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path);
+void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
+                    int threads);
 apr_status_t modrb_vm_submit(modrb_req_t *req);
 void modrb_log_exception(server_rec *s, const char *what);
 

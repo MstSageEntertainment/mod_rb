@@ -109,7 +109,7 @@ static const command_rec modrb_cmds[] = {
                  "On to serve this location with the Ruby application"),
     AP_INIT_TAKE1("RubyTimeout", modrb_set_timeout, NULL, ACCESS_CONF,
                   "Seconds to allow the application per request, 0 to disable"),
-    AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, GLOBAL_ONLY,
+    AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, RSRC_CONF,
                   "Path to a Ruby file that evaluates to a Rack application"),
     AP_INIT_TAKE1("RubyThreads", modrb_set_threads, NULL, RSRC_CONF,
                   "Number of Ruby worker threads per child, 1 to 256"),

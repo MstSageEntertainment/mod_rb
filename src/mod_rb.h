@@ -26,6 +26,7 @@
 #include "http_log.h"
 #include "http_protocol.h"
 #include "http_core.h"
+#include "ap_mpm.h"
 #include "apr_strings.h"
 #include "apr_lib.h"
 #include "apr_thread_proc.h"
@@ -39,6 +40,7 @@ extern module AP_MODULE_DECLARE_DATA rb_module;
 
 #define MODRB_THREADS_DEFAULT 4
 #define MODRB_THREADS_MAX 256
+#define MODRB_QUEUE_FALLBACK 256
 
 typedef struct {
     const char *app_path;

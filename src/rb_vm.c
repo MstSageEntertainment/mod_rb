@@ -257,6 +257,7 @@ static apr_status_t modrb_vm_stop(void *data) {
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
                     int threads) {
     modrb_vm_t *vm = apr_pcalloc(p, sizeof(*vm));
+    int depth = 0;
 
     vm->s = s;
     vm->pool = p;
@@ -265,7 +266,14 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
 
     apr_thread_mutex_create(&vm->mutex, APR_THREAD_MUTEX_DEFAULT, p);
     apr_thread_cond_create(&vm->cond, p);
-    apr_queue_create(&vm->queue, 256, p);
+    if (ap_mpm_query(AP_MPMQ_MAX_THREADS, &depth) != APR_SUCCESS || depth < 1) {
+        depth = MODRB_QUEUE_FALLBACK;
+    }
+
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "mod_rb: queue depth %d",
+                 depth);
+
+    apr_queue_create(&vm->queue, depth, p);
     apr_thread_create(&vm->thread, NULL, modrb_vm_main, vm, p);
 
     apr_thread_mutex_lock(vm->mutex);

@@ -193,6 +193,7 @@ static int modrb_handler(request_rec *r) {
 
     rv = modrb_vm_submit(req);
     if (rv != APR_SUCCESS) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r, "mod_rb: no Ruby app loaded, or shutting down");
         return HTTP_SERVICE_UNAVAILABLE;
     }
 

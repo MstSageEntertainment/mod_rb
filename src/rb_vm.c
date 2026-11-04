@@ -196,6 +196,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             } else {
                 vm->app = app;
                 rb_gc_register_address(&vm->app);
+                vm->app_loaded = 1;
                 ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
                              "mod_rb: loaded app from %s", vm->app_path);
             }
@@ -288,7 +289,7 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
 }
 
 apr_status_t modrb_vm_submit(modrb_req_t *req) {
-    if (modrb_vm == NULL) {
+    if (modrb_vm == NULL || !modrb_vm->app_loaded) {
         return APR_EINVAL;
     }
 

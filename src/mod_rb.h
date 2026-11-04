@@ -65,6 +65,7 @@ typedef struct {
     apr_queue_t *queue;
     const char *app_path;
     VALUE app;
+    int app_loaded;
 } modrb_vm_t;
 
 typedef struct {

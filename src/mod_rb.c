@@ -305,6 +305,57 @@ static const char *modrb_pass_env(cmd_parms *cmd, void *dummy,
     return modrb_env_add(cmd, name, value);
 }
 
+/*
+ * RubyAppDir <dir>: the working directory for the child, set in child_init
+ * before the Ruby VM starts (modrb_app_dir_apply). Without it mod_rb leaves
+ * the working directory alone: the service's child runs in httpd's install
+ * directory (mpm_winnt.c sets it), a console child in its launch directory.
+ * The working directory belongs to the whole process, so this reaches every
+ * module in the child; server config only, as with RubyEnv. A relative path
+ * resolves against ServerRoot, like every httpd path.
+ */
+static const char *modrb_set_app_dir(cmd_parms *cmd, void *dummy,
+                                     const char *arg) {
+    modrb_srv_cfg_t *cfg;
+    apr_finfo_t finfo;
+    apr_status_t rv;
+    const char *dir;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+
+    if (cfg->app_dir != NULL) {
+        return apr_psprintf(cmd->pool, "RubyAppDir: already set at %s:%d",
+                            cfg->app_dir_file, cfg->app_dir_line);
+    }
+
+    dir = ap_server_root_relative(cmd->pool, arg);
+    if (dir == NULL) {
+        return apr_pstrcat(cmd->pool, "RubyAppDir: invalid path ", arg, NULL);
+    }
+
+    rv = apr_stat(&finfo, dir, APR_FINFO_TYPE, cmd->temp_pool);
+    if (rv != APR_SUCCESS) {
+        return apr_psprintf(cmd->pool, "RubyAppDir: %s does not exist (%pm)",
+                            dir, &rv);
+    }
+
+    if (finfo.filetype != APR_DIR) {
+        return apr_psprintf(cmd->pool, "RubyAppDir: %s is not a directory",
+                            dir);
+    }
+
+    cfg->app_dir = dir;
+    cfg->app_dir_file = cmd->directive != NULL ? cmd->directive->filename : "?";
+    cfg->app_dir_line = cmd->directive != NULL ? cmd->directive->line_num : 0;
+
+    return NULL;
+}
+
 static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
@@ -320,6 +371,9 @@ static const command_rec modrb_cmds[] = {
                    "Environment variable NAME for the Ruby VM's process, from "
                    "the Define or httpd environment variable SOURCE "
                    "(default NAME)"),
+    AP_INIT_TAKE1("RubyAppDir", modrb_set_app_dir, NULL, RSRC_CONF,
+                  "Working directory for the child process running the Ruby "
+                  "app (absolute, or relative to ServerRoot)"),
     {NULL}};
 
 /*
@@ -401,6 +455,37 @@ static int modrb_env_apply(apr_pool_t *p, server_rec *s,
     return ok;
 }
 
+/*
+ * Apply RubyAppDir in the child: after RubyEnv, before the VM thread starts,
+ * so every Ruby step (ruby_options, relative RUBYLIB entries, the app load)
+ * sees it. child_init runs before mpm_winnt creates the child's worker
+ * threads, so no request thread exists yet. Modules whose own startup ran
+ * earlier keep what they read then (PHP reads the directory once, in
+ * post_config). Returns 0 if the directory could not be set.
+ */
+static int modrb_app_dir_apply(apr_pool_t *p, server_rec *s,
+                               const modrb_srv_cfg_t *cfg) {
+    apr_status_t rv;
+
+    if (cfg->app_dir == NULL) {
+        return 1;
+    }
+
+    rv = apr_filepath_set(cfg->app_dir, p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                     "mod_rb: RubyAppDir %s (%s:%d) could not be set",
+                     cfg->app_dir, cfg->app_dir_file, cfg->app_dir_line);
+        return 0;
+    }
+
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                 "mod_rb: working directory set to %s (RubyAppDir)",
+                 cfg->app_dir);
+
+    return 1;
+}
+
 static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
     const char *app_path = cfg->app_path;
@@ -409,6 +494,14 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
                      "mod_rb: not loading %s: its environment could not be "
                      "set (see above); requests will get 503",
+                     app_path);
+        app_path = NULL;
+    }
+
+    if (!modrb_app_dir_apply(p, s, cfg) && app_path != NULL) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
+                     "mod_rb: not loading %s: its working directory could "
+                     "not be set (see above); requests will get 503",
                      app_path);
         app_path = NULL;
     }

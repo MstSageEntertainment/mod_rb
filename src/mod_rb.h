@@ -69,6 +69,9 @@ typedef struct {
     int app_kind; /* MODRB_APP_RUBY or MODRB_APP_RACKUP */
     int threads;
     apr_array_header_t *env; /* of modrb_env_t, in config order */
+    const char *app_dir;     /* RubyAppDir, absolute; NULL: leave it alone */
+    const char *app_dir_file; /* where RubyAppDir was set, for errors */
+    int app_dir_line;
 } modrb_srv_cfg_t;
 
 typedef struct {

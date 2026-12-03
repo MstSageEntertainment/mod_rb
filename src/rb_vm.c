@@ -299,10 +299,29 @@ static void modrb_vm_drain(modrb_vm_t *vm, int status);
 
 typedef struct {
     modrb_vm_t *vm;
-    apr_time_t deadline; /* 0: wait for an exit only */
+    apr_time_t deadline; /* 0: wait for an exit only (nothing pending) */
     modrb_worker_t **batch;
     int n;
 } modrb_sup_wait_t;
+
+/*
+ * The supervisor's state. It lives in modrb_vm_main's frame, outside every
+ * rb_protect, so an exception that ends a protected call (the wait, or
+ * starting a thread) loses none of it. Only the VM thread touches it.
+ * A worker slot is always in exactly one place: running (counted in live),
+ * vm->exited, sw.batch, or pending.
+ */
+typedef struct {
+    int live;                   /* worker threads running */
+    int pending_n;              /* slots waiting for a start, oldest first */
+    modrb_worker_t **pending;
+    apr_time_t starts[MODRB_RESPAWN_MAX]; /* replacement rate (0 = unused) */
+    apr_time_t deferred_logged; /* last "deferred" crit line */
+    apr_time_t retry_at;        /* after a failed start: not before this */
+    apr_time_t fail_logged;     /* last "could not start" line */
+    int fail_suppressed;        /* failed starts not logged since then */
+    modrb_sup_wait_t sw;
+} modrb_sup_t;
 
 /*
  * The supervisor's wait, without the GVL; holds vm->sup_mutex only. Returns
@@ -404,105 +423,235 @@ static void modrb_start_record(apr_time_t *starts, apr_time_t now) {
 }
 
 /*
+ * rb_protect body: the supervisor's wait. The caller presets sw.n to 0, so
+ * an exception delivered before the wait runs (Ruby's interrupt check on the
+ * way in) moves nothing; one delivered after it (the check on the way out)
+ * leaves a complete batch in sw, which the caller still processes.
+ */
+static VALUE modrb_sup_wait_body(VALUE arg) {
+    modrb_sup_t *sup = (modrb_sup_t *)arg;
+
+    rb_thread_call_without_gvl(modrb_sup_wait, &sup->sw, modrb_sup_unblock,
+                               sup->sw.vm);
+
+    return Qnil;
+}
+
+/*
+ * rb_protect body: start a worker thread. thread_create_core (thread.c) has
+ * no interrupt check and raises only before a thread exists (frozen
+ * ThreadGroup, failed allocation, or native_thread_create failing, after
+ * which the thread is removed), so an exception here means no thread was
+ * started.
+ */
+static VALUE modrb_create_body(VALUE arg) {
+    return rb_thread_create(modrb_worker_main, (void *)arg);
+}
+
+static VALUE modrb_exc_text(VALUE err) {
+    return rb_sprintf("%" PRIsVALUE ": %" PRIsVALUE,
+                      rb_class_name(rb_obj_class(err)),
+                      rb_funcall(err, rb_intern("message"), 0));
+}
+
+/*
+ * After a non-zero rb_protect state on the VM thread: log what was caught
+ * (when log is set) as one line, "<what>: <Class>: <message>", and clear it.
+ * Formatting runs Ruby code, so it is protected too.
+ */
+static void modrb_absorb(modrb_vm_t *vm, const char *what, int log) {
+    VALUE err = rb_errinfo();
+
+    if (log) {
+        int state = 0;
+        VALUE text = Qnil;
+
+        if (rb_obj_is_kind_of(err, rb_eException)) {
+            text = rb_protect(modrb_exc_text, err, &state);
+        }
+
+        if (!state && RB_TYPE_P(text, T_STRING)) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s, "mod_rb: %s: %.*s",
+                         what, (int)RSTRING_LEN(text), RSTRING_PTR(text));
+        } else {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                         "mod_rb: %s: (could not format exception)", what);
+        }
+
+        RB_GC_GUARD(text);
+    }
+
+    rb_set_errinfo(Qnil);
+}
+
+/*
+ * Start a worker thread in slot w (VM thread, GVL held, no mod_rb mutex).
+ * On failure no thread exists, the slot stays wherever the caller keeps it,
+ * and retry_at is set, so a pending slot always has a time to try again.
+ * The first failure is logged, then at most one line per window.
+ */
+static int modrb_start_worker(modrb_vm_t *vm, modrb_sup_t *sup,
+                              modrb_worker_t *w, VALUE list) {
+    int state = 0;
+    VALUE t;
+    apr_time_t now;
+
+    w->pop_rc = MODRB_POP_INTERRUPTED;
+    w->current = NULL;
+    w->exit_reason = NULL;
+
+    t = rb_protect(modrb_create_body, (VALUE)w, &state);
+
+    if (state == 0) {
+        rb_ary_store(list, w->index, t);
+        sup->live++;
+        return 1;
+    }
+
+    now = apr_time_now();
+    sup->retry_at = now + MODRB_WAIT_TICK;
+
+    if (sup->fail_logged == 0 ||
+        now - sup->fail_logged >=
+            apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC)) {
+        char what[160];
+
+        apr_snprintf(what, sizeof(what),
+                     "could not start worker %d (%d more failed start(s) "
+                     "not logged); retrying every second",
+                     w->index, sup->fail_suppressed);
+        modrb_absorb(vm, what, 1);
+        sup->fail_logged = now;
+        sup->fail_suppressed = 0;
+    } else {
+        modrb_absorb(vm, NULL, 0);
+        sup->fail_suppressed++;
+    }
+
+    return 0;
+}
+
+/*
  * The VM thread after startup: replaces dead workers instead of joining
  * them (Thread#join would re-raise a worker's exception here). GVL held
  * except inside modrb_sup_wait. Past MODRB_RESPAWN_MAX replacements in the
  * window, replacement waits until the window allows it; while no worker is
  * alive, no_workers is set and requests get 503 at once. Returns once
  * stopping is set and every worker has exited.
+ *
+ * Exceptions raised into this thread (Thread.main.raise, a thread's
+ * SystemExit forwarded to the main thread, abort_on_exception) can only
+ * arrive inside the two protected calls, the wait and starting a thread;
+ * everything else here is C. They are logged and ignored: httpd, not the
+ * app, decides when this process stops. All state is in *sup, outside the
+ * protected calls, so none is lost when one of them ends early.
  */
-static void modrb_supervise(modrb_vm_t *vm, VALUE list) {
-    int n = vm->threads;
-    int live = n;
-    int pending_n = 0;
-    modrb_worker_t **pending = apr_pcalloc(vm->pool, sizeof(*pending) * n);
-    apr_time_t starts[MODRB_RESPAWN_MAX] = {0};
-    apr_time_t deferred_logged = 0;
-    modrb_sup_wait_t sw;
-
-    sw.vm = vm;
-    sw.batch = apr_pcalloc(vm->pool, sizeof(*sw.batch) * n);
-
+static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
     for (;;) {
         int stopping = apr_atomic_read32(&vm->stopping) != 0;
+        int state = 0;
         apr_time_t now;
         int i;
 
-        if (stopping && live == 0) {
-            break;
-        }
-
-        sw.deadline =
-            (!stopping && pending_n > 0) ? modrb_next_start(starts) : 0;
-        sw.n = 0;
-        rb_thread_call_without_gvl(modrb_sup_wait, &sw, modrb_sup_unblock,
-                                   vm);
-
-        stopping = apr_atomic_read32(&vm->stopping) != 0;
-
-        for (i = 0; i < sw.n; i++) {
-            live--;
-
-            if (!stopping) {
-                pending[pending_n++] = sw.batch[i];
-            }
-        }
-
         if (stopping) {
-            pending_n = 0;
-            continue;
+            sup->pending_n = 0;
+
+            if (sup->live == 0) {
+                break;
+            }
         }
 
         now = apr_time_now();
 
-        while (pending_n > 0 && modrb_start_allowed(starts, now)) {
-            modrb_worker_t *w = pending[0];
+        if (!stopping) {
+            /* Start what the retry time and the rate allow. A slot leaves
+             * pending only once its thread exists. */
+            while (sup->pending_n > 0 && now >= sup->retry_at &&
+                   modrb_start_allowed(sup->starts, now)) {
+                modrb_worker_t *w = sup->pending[0];
 
-            for (i = 1; i < pending_n; i++) {
-                pending[i - 1] = pending[i];
+                if (!modrb_start_worker(vm, sup, w, list)) {
+                    break; /* stays at the head; retry_at is set */
+                }
+
+                for (i = 1; i < sup->pending_n; i++) {
+                    sup->pending[i - 1] = sup->pending[i];
+                }
+                sup->pending_n--;
+                modrb_start_record(sup->starts, now);
+
+                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                             "mod_rb: started a replacement for worker %d",
+                             w->index);
             }
-            pending_n--;
 
-            w->pop_rc = MODRB_POP_INTERRUPTED;
-            w->current = NULL;
-            w->exit_reason = NULL;
+            if (sup->pending_n > 0 && !modrb_start_allowed(sup->starts, now) &&
+                (sup->deferred_logged == 0 ||
+                 now - sup->deferred_logged >=
+                     apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC))) {
+                ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
+                             "mod_rb: replacing %d Ruby worker(s) deferred: "
+                             "%d replacements in %d s; next in %d s",
+                             sup->pending_n, MODRB_RESPAWN_MAX,
+                             MODRB_RESPAWN_WINDOW_SEC,
+                             (int)apr_time_sec(modrb_next_start(sup->starts) -
+                                               now));
+                sup->deferred_logged = now;
+            }
 
-            rb_ary_store(list, w->index,
-                         rb_thread_create(modrb_worker_main, w));
-            live++;
-            modrb_start_record(starts, now);
+            if (sup->live == 0 && !apr_atomic_read32(&vm->no_workers)) {
+                apr_atomic_set32(&vm->no_workers, 1);
+                ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
+                             "mod_rb: no live Ruby workers; requests get 503 "
+                             "until one is started");
+                modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+            }
 
-            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                         "mod_rb: started a replacement for worker %d",
-                         w->index);
+            if (sup->live > 0 && apr_atomic_read32(&vm->no_workers)) {
+                apr_atomic_set32(&vm->no_workers, 0);
+                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                             "mod_rb: Ruby workers available again");
+            }
         }
 
-        if (pending_n > 0 &&
-            (deferred_logged == 0 ||
-             now - deferred_logged >=
-                 apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC))) {
-            ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
-                         "mod_rb: replacing %d Ruby worker(s) deferred: %d "
-                         "replacements in %d s; next in %d s",
-                         pending_n, MODRB_RESPAWN_MAX,
-                         MODRB_RESPAWN_WINDOW_SEC,
-                         (int)apr_time_sec(modrb_next_start(starts) - now));
-            deferred_logged = now;
+        /* A deadline of 0 means only "nothing pending" (or stopping). With a
+         * slot pending, wake when it may be tried: at the retry time if the
+         * rate allows a start now, else when the window frees. */
+        sup->sw.deadline = 0;
+
+        if (!stopping && sup->pending_n > 0) {
+            apr_time_t at = modrb_start_allowed(sup->starts, now)
+                                ? sup->retry_at
+                                : modrb_next_start(sup->starts);
+
+            /* Defensive: at is normally in the future here (a failed start
+             * sets retry_at ahead; a closed window ends later). If not, wake
+             * at once rather than ever passing 0 (wait for an exit only). */
+            sup->sw.deadline = at > now ? at : now + 1;
         }
 
-        if (live == 0 && !apr_atomic_read32(&vm->no_workers)) {
-            apr_atomic_set32(&vm->no_workers, 1);
-            ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
-                         "mod_rb: no live Ruby workers; requests get 503 "
-                         "until one is replaced");
-            modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+        sup->sw.n = 0;
+        rb_protect(modrb_sup_wait_body, (VALUE)sup, &state);
+
+        if (state) {
+            modrb_absorb(vm,
+                         "ignored an exception raised into the VM thread "
+                         "(while waiting)",
+                         1);
         }
 
-        if (live > 0 && apr_atomic_read32(&vm->no_workers)) {
-            apr_atomic_set32(&vm->no_workers, 0);
-            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                         "mod_rb: Ruby workers available again");
+        /* Runs whether or not the wait ended in an exception. */
+        stopping = apr_atomic_read32(&vm->stopping) != 0;
+
+        for (i = 0; i < sup->sw.n; i++) {
+            sup->live--;
+
+            if (!stopping) {
+                sup->pending[sup->pending_n++] = sup->sw.batch[i];
+            }
         }
+
+        sup->sw.n = 0;
     }
 }
 
@@ -595,24 +744,44 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             modrb_worker_t *workers =
                 apr_pcalloc(vm->pool, sizeof(*workers) * n);
             VALUE list = rb_ary_new_capa(n);
+            modrb_sup_t sup;
             int i;
+
+            memset(&sup, 0, sizeof(sup));
+            sup.pending = apr_pcalloc(vm->pool, sizeof(*sup.pending) * n);
+            sup.sw.vm = vm;
+            sup.sw.batch = apr_pcalloc(vm->pool, sizeof(*sup.sw.batch) * n);
 
             for (i = 0; i < n; i++) {
                 workers[i].vm = vm;
                 workers[i].index = i;
-                rb_ary_push(list,
-                            rb_thread_create(modrb_worker_main, &workers[i]));
+                rb_ary_store(list, i, Qnil);
+            }
+
+            /* A slot whose first start fails goes to pending, with
+             * retry_at set, and the supervisor retries it. */
+            for (i = 0; i < n; i++) {
+                if (!modrb_start_worker(vm, &sup, &workers[i], list)) {
+                    sup.pending[sup.pending_n++] = &workers[i];
+                }
             }
 
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                         "mod_rb: %d worker threads", n);
+                         "mod_rb: %d worker threads", sup.live);
+
+            if (sup.live < n) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                             "mod_rb: only %d of %d worker threads started; "
+                             "retrying the rest",
+                             sup.live, n);
+            }
 
             apr_thread_mutex_lock(vm->mutex);
             vm->ready = 1;
             apr_thread_cond_broadcast(vm->cond);
             apr_thread_mutex_unlock(vm->mutex);
 
-            modrb_supervise(vm, list);
+            modrb_supervise(vm, &sup, list);
 
             RB_GC_GUARD(list);
         }

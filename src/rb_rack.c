@@ -54,21 +54,20 @@ static void modrb_env_headers(VALUE env, request_rec *r) {
     }
 }
 
-static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
-    request_rec *r = (request_rec *)arg;
-    VALUE skey = rb_obj_as_string(key);
+/*
+ * One response header value: a String, or anything else via #to_s. Rack 2
+ * joined multiple values with "\n", so each line becomes its own header;
+ * an empty value yields no lines and so no header.
+ */
+static void modrb_add_header_value(request_rec *r, const char *name,
+                                   VALUE val) {
     VALUE sval = rb_obj_as_string(val);
-    const char *name;
     char *copy;
     char *last = NULL;
     char *line;
 
-    name = apr_pstrmemdup(r->pool, RSTRING_PTR(skey), RSTRING_LEN(skey));
     copy = apr_pstrmemdup(r->pool, RSTRING_PTR(sval), RSTRING_LEN(sval));
-
-    if (strcasecmp(name, "content-length") == 0) {
-        return ST_CONTINUE;
-    }
+    RB_GC_GUARD(sval);
 
     for (line = apr_strtok(copy, "\n", &last); line != NULL;
          line = apr_strtok(NULL, "\n", &last)) {
@@ -77,6 +76,34 @@ static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
         } else {
             apr_table_add(r->headers_out, name, line);
         }
+    }
+}
+
+/*
+ * rb_hash_foreach callback over the Rack response headers. Rack 3 allows an
+ * Array of values (Rails sends multiple set-cookie that way); each element
+ * is added separately, so apr_table_add keeps every one.
+ */
+static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
+    request_rec *r = (request_rec *)arg;
+    VALUE skey = rb_obj_as_string(key);
+    const char *name;
+
+    name = apr_pstrmemdup(r->pool, RSTRING_PTR(skey), RSTRING_LEN(skey));
+    RB_GC_GUARD(skey);
+
+    if (strcasecmp(name, "content-length") == 0) {
+        return ST_CONTINUE;
+    }
+
+    if (RB_TYPE_P(val, T_ARRAY)) {
+        long i;
+
+        for (i = 0; i < RARRAY_LEN(val); i++) {
+            modrb_add_header_value(r, name, rb_ary_entry(val, i));
+        }
+    } else {
+        modrb_add_header_value(r, name, val);
     }
 
     return ST_CONTINUE;

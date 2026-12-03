@@ -1,6 +1,6 @@
 /* mod_rb - the  Rack protocol: request environment, resposne, body. */
 
-#include "mod_rb.h"
+#include "rb_internal.h"
 
 APLOG_USE_MODULE(rb);
 
@@ -274,7 +274,7 @@ void modrb_rack_init(void) {
 static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
 
-    return rb_funcall(ctx->vm->app, rb_intern("call"), 1, ctx->env);
+    return rb_funcall(ctx->app, rb_intern("call"), 1, ctx->env);
 }
 
 VALUE modrb_call_app(VALUE arg) {
@@ -332,7 +332,7 @@ VALUE modrb_call_app(VALUE arg) {
                 rb_const_get(rb_cObject, rb_intern("Timeout")),
                 rb_intern("timeout"), 1, args, modrb_call_block, (VALUE)ctx);
         } else {
-            triple = rb_funcall(ctx->vm->app, rb_intern("call"), 1, env);
+            triple = rb_funcall(ctx->app, rb_intern("call"), 1, env);
         }
     }
 

@@ -2,6 +2,13 @@
 
 #include "mod_rb.h"
 
+#ifdef _WIN32
+#include <windows.h> /* MultiByteToWideChar, SecureZeroMemory */
+#endif
+#include <errno.h>  /* EILSEQ, errno */
+#include <stdlib.h> /* _wputenv_s, setenv */
+#include <string.h> /* strstr, strpbrk */
+
 /*
  * The mount is set by RubyHandler On (modrb_set_handler), not here: every
  * section that uses any mod_rb directive gets a config, and taking its path
@@ -333,6 +340,8 @@ static int modrb_env_set(apr_pool_t *p, const char *name, const char *value) {
     MultiByteToWideChar(CP_UTF8, 0, value, -1, wvalue, vlen);
 
     rc = _wputenv_s(wname, wvalue);
+    /* Clears only this temporary UTF-16 copy. The value itself stays in
+     * cfg->env and in the process environment (where the app reads it). */
     SecureZeroMemory(wvalue, vlen * sizeof(wchar_t));
 
     return rc;
@@ -551,10 +560,7 @@ static int modrb_handler(request_rec *r) {
 
 static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
                              apr_pool_t *ptemp, server_rec *s) {
-    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
-                 "mod_rb: Ruby API %d.%d.%d, runtime %s",
-                 RUBY_API_VERSION_MAJOR, RUBY_API_VERSION_MINOR,
-                 RUBY_API_VERSION_TEENY, ruby_version);
+    modrb_log_versions(s);
     return OK;
 }
 

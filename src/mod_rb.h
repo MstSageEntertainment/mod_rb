@@ -1,25 +1,12 @@
-/* mod_rb - shared types and the include preamble. */
+/*
+ * mod_rb - the Apache side's header: config, request records, the queue and
+ * the supervisor's state. No Ruby headers here. Everything that touches the
+ * Ruby C API lives in rb_vm.c and rb_rack.c, which include rb_internal.h
+ * (Ruby's headers first, then this one).
+ */
 
 #ifndef MOD_RB_H
 #define MOD_RB_H
-
-/*
- *  Ruby must be included before APR/httpd. Ruby's win32.h defines struct iovec
- *  unguarded; APR's apr_want.h guards its identical definition behind
- *  APR_IOVEC_DEFINED, so Ruby goes first and we tell APR to stand down.
- *
- *  Ruby's win32.h also defines strcasecmp/strncasecmp, which apr_general.h
- *  redefines identically; MSVC warns on any macro redefinition, so Ruby's are
- *  dropped and APR's are allowed to land.
- */
-#include <ruby.h>
-#include <ruby/version.h>
-#include <ruby/thread.h>
-
-#define APR_IOVEC_DEFINED 1
-
-#undef strcasecmp
-#undef strncasecmp
 
 #include "httpd.h"
 #include "http_config.h"
@@ -86,7 +73,6 @@ typedef struct {
     int threads;
     apr_queue_t *queue;
     const char *app_path;
-    VALUE app;
     int app_loaded;
     volatile apr_uint32_t stopping;
     /* Set while no worker is alive (replacement deferred); clears when one
@@ -130,23 +116,17 @@ typedef struct {
     apr_time_t queued;
 } modrb_req_t;
 
-typedef struct {
-    modrb_vm_t *vm;
-    modrb_req_t *req;
-    VALUE env;
-} modrb_call_ctx_t;
-
-/* rb_vm.c */
-void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
-                    int threads);
+/* req_queue.c: request records and the queue (Apache side) */
+void modrb_vm_set(modrb_vm_t *vm);
 apr_status_t modrb_vm_submit(modrb_req_t *req);
 int modrb_vm_unavailable(void);
+void modrb_vm_drain(modrb_vm_t *vm, int status);
 modrb_req_t *modrb_req_create(request_rec *r);
 void modrb_req_release(modrb_req_t *req);
-void modrb_log_exception(server_rec *s, const char *what);
 
-/* rb_rack.c */
-VALUE modrb_call_app(VALUE arg);
-void modrb_rack_init(void);
+/* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
+void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
+                    int threads);
+void modrb_log_versions(server_rec *s);
 
 #endif

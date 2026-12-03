@@ -1,6 +1,6 @@
 /* mod_rb - Ruby VM thread: startup, request dispatch, shutdown */
 
-#include "mod_rb.h"
+#include "rb_internal.h"
 #include "ruby/internal/memory.h"
 
 APLOG_USE_MODULE(rb);
@@ -36,7 +36,20 @@ static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
 }
 #endif /* ifdef WIN32 */
 
-static modrb_vm_t *modrb_vm = NULL;
+/* The loaded app, set on the VM thread and registered with the GC there;
+ * workers read it into their call context. Ruby side only. */
+static VALUE modrb_app;
+
+/*
+ * The versions line logged in post_config (mod_rb.c). It lives here so the
+ * Apache side needs no Ruby headers.
+ */
+void modrb_log_versions(server_rec *s) {
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                 "mod_rb: Ruby API %d.%d.%d, runtime %s",
+                 RUBY_API_VERSION_MAJOR, RUBY_API_VERSION_MINOR,
+                 RUBY_API_VERSION_TEENY, ruby_version);
+}
 
 /*
  * rb_protect that does not swallow a kill. A kill (Thread#kill, Thread#exit,
@@ -435,6 +448,7 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
         ctx.vm = vm;
         ctx.req = req;
+        ctx.app = modrb_app;
 
         /* A kill during the request is re-thrown by modrb_protect before
          * the request is completed: the exit handler answers it with 500
@@ -476,7 +490,6 @@ static VALUE modrb_worker_main(void *data) {
                      (VALUE)data);
 }
 
-static void modrb_vm_drain(modrb_vm_t *vm, int status);
 
 typedef struct {
     modrb_vm_t *vm;
@@ -906,8 +919,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                              "responding to #call",
                              vm->app_path);
             } else {
-                vm->app = app;
-                rb_gc_register_address(&vm->app);
+                modrb_app = app;
+                rb_gc_register_address(&modrb_app);
                 vm->app_loaded = 1;
                 ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
                              "mod_rb: loaded app from %s", vm->app_path);
@@ -974,39 +987,6 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
     return NULL;
 }
 
-/*
- * Answer every still-queued request with status and drop the queue's
- * reference to each. Writes only failed, status and done (plus a broadcast)
- * under that request's mutex, and its refs atomically; never touches r. An
- * entry a handler already abandoned is just released.
- */
-static void modrb_vm_drain(modrb_vm_t *vm, int status) {
-    void *item;
-    int n = 0;
-
-    while (apr_queue_trypop(vm->queue, &item) == APR_SUCCESS) {
-        modrb_req_t *req = item;
-
-        apr_thread_mutex_lock(req->mutex);
-
-        if (!req->abandoned && !req->claimed && !req->done) {
-            req->failed = 1;
-            req->status = status;
-            req->done = 1;
-            apr_thread_cond_broadcast(req->cond);
-        }
-
-        apr_thread_mutex_unlock(req->mutex);
-        modrb_req_release(req);
-        n++;
-    }
-
-    if (n > 0) {
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                     "mod_rb: drained %d queued request(s)", n);
-    }
-}
-
 static apr_status_t modrb_vm_stop(void *data) {
     modrb_vm_t *vm = data;
     apr_status_t rv;
@@ -1056,62 +1036,7 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
     }
     apr_thread_mutex_unlock(vm->mutex);
 
-    modrb_vm = vm;
+    modrb_vm_set(vm);
 
     apr_pool_cleanup_register(p, vm, modrb_vm_stop, apr_pool_cleanup_null);
-}
-
-/*
- * Never blocks: once handlers can abandon queued requests, the queue can
- * hold more entries than there are Apache threads, so it can fill.
- * APR_EAGAIN means full.
- */
-apr_status_t modrb_vm_submit(modrb_req_t *req) {
-    if (modrb_vm == NULL || !modrb_vm->app_loaded || modrb_vm_unavailable()) {
-        return APR_EINVAL;
-    }
-
-    return apr_queue_trypush(modrb_vm->queue, req);
-}
-
-/* Stopping, or no worker alive right now: queued requests can't be served. */
-int modrb_vm_unavailable(void) {
-    return modrb_vm != NULL && (apr_atomic_read32(&modrb_vm->stopping) != 0 ||
-                                apr_atomic_read32(&modrb_vm->no_workers) != 0);
-}
-
-modrb_req_t *modrb_req_create(request_rec *r) {
-    apr_pool_t *own;
-    modrb_req_t *req;
-
-    if (apr_pool_create_unmanaged_ex(&own, NULL, NULL) != APR_SUCCESS) {
-        return NULL;
-    }
-
-    req = apr_pcalloc(own, sizeof(*req));
-    req->own = own;
-    req->pool = r->pool;
-    req->r = r;
-    req->queued = apr_time_now();
-    apr_atomic_set32(&req->refs, 2);
-
-    if (apr_thread_mutex_create(&req->mutex, APR_THREAD_MUTEX_DEFAULT, own) !=
-            APR_SUCCESS ||
-        apr_thread_cond_create(&req->cond, own) != APR_SUCCESS) {
-        apr_pool_destroy(own);
-        return NULL;
-    }
-
-    return req;
-}
-
-/*
- * Drop one reference. Callers have already unlocked req->mutex and touch
- * nothing in req afterwards; whoever drops the last one frees the pool, and
- * with it the mutex and cond.
- */
-void modrb_req_release(modrb_req_t *req) {
-    if (apr_atomic_dec32(&req->refs) == 0) {
-        apr_pool_destroy(req->own);
-    }
 }

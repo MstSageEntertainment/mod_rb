@@ -64,20 +64,46 @@ static VALUE modrb_load_app(VALUE arg) {
                       rb_str_new_cstr(path), INT2FIX(1));
 }
 
+/* What a worker's queue wait ended with (modrb_worker_t.pop_rc). */
+enum {
+    MODRB_POP_INTERRUPTED, /* APR_EINTR, or the wait never ran: wait again */
+    MODRB_POP_ITEM,        /* a request was popped */
+    MODRB_POP_STOP         /* the queue was terminated, or a hard error */
+};
+
 typedef struct {
     modrb_vm_t *vm;
     int index;
+    int pop_rc;
 } modrb_worker_t;
 
+/*
+ * Runs without the GVL. apr_queue_pop waits with a single condition wait
+ * and returns APR_EINTR whenever it wakes to an empty queue (an interrupt or
+ * a spurious wake-up), so APR_EINTR means "wait again", not "stop". Only
+ * APR_EOF (terminated) ends the worker. pop_rc is preset by the caller, so a
+ * wait that never runs also reads as interrupted.
+ */
 static void *modrb_queue_pop(void *data) {
     modrb_worker_t *w = data;
     void *item = NULL;
+    apr_status_t rv = apr_queue_pop(w->vm->queue, &item);
 
-    if (apr_queue_pop(w->vm->queue, &item) != APR_SUCCESS) {
-        return NULL;
+    if (rv == APR_SUCCESS) {
+        w->pop_rc = MODRB_POP_ITEM;
+        return item;
     }
 
-    return item;
+    if (rv != APR_EINTR) {
+        if (rv != APR_EOF) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, rv, w->vm->s,
+                         "mod_rb: worker %d: waiting for requests failed",
+                         w->index);
+        }
+        w->pop_rc = MODRB_POP_STOP;
+    }
+
+    return NULL;
 }
 
 static VALUE modrb_worker_main(void *data) {
@@ -85,15 +111,21 @@ static VALUE modrb_worker_main(void *data) {
     modrb_vm_t *vm = w->vm;
 
     for (;;) {
-        modrb_req_t *req =
-            rb_thread_call_without_gvl(modrb_queue_pop, w, NULL, NULL);
+        modrb_req_t *req;
         modrb_call_ctx_t ctx;
         int state = 0;
         int failed;
         VALUE v;
 
-        if (req == NULL) {
+        w->pop_rc = MODRB_POP_INTERRUPTED;
+        req = rb_thread_call_without_gvl(modrb_queue_pop, w, NULL, NULL);
+
+        if (w->pop_rc == MODRB_POP_STOP) {
             break;
+        }
+
+        if (w->pop_rc != MODRB_POP_ITEM) {
+            continue;
         }
 
         /* Claim it, unless its handler already gave up and returned. */

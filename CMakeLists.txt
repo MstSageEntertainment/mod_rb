@@ -79,5 +79,15 @@ else()
       "${HTTPD_INCLUDEDIR}" "${APR_INCLUDEDIR}")
   target_link_options(mod_rb PRIVATE ${RUBY_LIBARG})
 
+  # Export rb_module only, as libtool does for httpd's own modules
+  # (finding 24). AP_MODULE_DECLARE_DATA is empty on Unix, so without this
+  # every cross-file modrb_* function would be exported too.
+  set(MODRB_VERSION_SCRIPT "${CMAKE_BINARY_DIR}/mod_rb.map")
+  file(WRITE "${MODRB_VERSION_SCRIPT}" "{ global: rb_module; local: *; };\n")
+  target_link_options(mod_rb PRIVATE
+      "LINKER:--version-script=${MODRB_VERSION_SCRIPT}")
+  set_property(TARGET mod_rb APPEND PROPERTY
+      LINK_DEPENDS "${MODRB_VERSION_SCRIPT}")
+
   install(TARGETS mod_rb LIBRARY DESTINATION "${HTTPD_LIBEXECDIR}")
 endif()

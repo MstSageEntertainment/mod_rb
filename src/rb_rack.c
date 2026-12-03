@@ -271,8 +271,6 @@ void modrb_rack_init(void) {
     rb_gc_register_address(&modrb_errors_class);
 }
 
-#define MODRB_TIMEOUT_DEFAULT 30
-
 static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
 

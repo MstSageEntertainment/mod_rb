@@ -33,6 +33,7 @@
 #include "apr_thread_mutex.h"
 #include "apr_thread_cond.h"
 #include "apr_queue.h"
+#include "apr_atomic.h"
 #include "util_filter.h"
 #include "apr_buckets.h"
 
@@ -41,6 +42,8 @@ extern module AP_MODULE_DECLARE_DATA rb_module;
 #define MODRB_THREADS_DEFAULT 4
 #define MODRB_THREADS_MAX 256
 #define MODRB_QUEUE_FALLBACK 256
+#define MODRB_TIMEOUT_DEFAULT 30
+#define MODRB_WAIT_TICK apr_time_from_sec(1)
 
 typedef struct {
     const char *app_path;
@@ -66,12 +69,26 @@ typedef struct {
     const char *app_path;
     VALUE app;
     int app_loaded;
+    volatile apr_uint32_t stopping;
 } modrb_vm_t;
 
+/*
+ * The rendezvous record for one request. It lives in its own pool, not
+ * r->pool, because a handler may give up and return while its entry is
+ * still queued. refs (handler + queue) is atomic, not under mutex; the last
+ * release destroys own. claimed and abandoned are set under mutex: a worker
+ * claims only if not abandoned, a handler abandons only if not claimed.
+ * The body and result stay in r->pool (pool), which only a worker that has
+ * claimed the request touches.
+ */
 typedef struct {
+    apr_pool_t *own;
+    volatile apr_uint32_t refs;
     apr_pool_t *pool;
     apr_thread_mutex_t *mutex;
     apr_thread_cond_t *cond;
+    int claimed;
+    int abandoned;
     int done;
     int failed;
     const char *result;
@@ -93,6 +110,9 @@ typedef struct {
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
                     int threads);
 apr_status_t modrb_vm_submit(modrb_req_t *req);
+int modrb_vm_stopping(void);
+modrb_req_t *modrb_req_create(request_rec *r);
+void modrb_req_release(modrb_req_t *req);
 void modrb_log_exception(server_rec *s, const char *what);
 
 /* rb_rack.c */

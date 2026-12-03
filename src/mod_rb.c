@@ -221,49 +221,105 @@ static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {
 static int modrb_handler(request_rec *r) {
     modrb_req_t *req;
     apr_status_t rv;
+    apr_time_t deadline = 0;
+    int secs;
+    int done;
+    int failed = 0;
+    int status = 0;
+    const char *result = NULL;
+    apr_size_t len = 0;
 
     modrb_dir_cfg_t *dcfg = ap_get_module_config(r->per_dir_config, &rb_module);
     if (dcfg == NULL || dcfg->enabled != 1) {
         return DECLINED;
     }
 
-    req = apr_pcalloc(r->pool, sizeof(*req));
-    req->pool = r->pool;
-    req->r = r;
-
-    req->queued = apr_time_now();
+    req = modrb_req_create(r);
+    if (req == NULL) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "mod_rb: could not create the request record");
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
 
     {
-
         int rc = modrb_read_body(r, &req->body, &req->body_len);
 
         if (rc != OK) {
+            modrb_req_release(req); /* the queue's reference, never used */
+            modrb_req_release(req);
             return rc;
         }
     }
 
-    apr_thread_mutex_create(&req->mutex, APR_THREAD_MUTEX_DEFAULT, r->pool);
-    apr_thread_cond_create(&req->cond, r->pool);
-
     rv = modrb_vm_submit(req);
     if (rv != APR_SUCCESS) {
-        ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r, "mod_rb: no Ruby app loaded, or shutting down");
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
+                      rv == APR_EAGAIN
+                          ? "mod_rb: request queue full"
+                          : "mod_rb: no Ruby app loaded, or shutting down");
+        modrb_req_release(req); /* the queue never took it */
+        modrb_req_release(req);
         return HTTP_SERVICE_UNAVAILABLE;
     }
 
+    /* The same budget modrb_call_app applies, counted from arrival. */
+    secs = dcfg->timeout >= 0 ? dcfg->timeout : MODRB_TIMEOUT_DEFAULT;
+    if (secs > 0) {
+        deadline = req->queued + apr_time_from_sec(secs);
+    }
+
+    /*
+     * Wait in ticks. While no worker has claimed the request, give up once
+     * the budget is spent or the VM is stopping. Once claimed, the worker
+     * owns r, so wait for done; with no budget left the tick is the full
+     * second, never zero.
+     */
     apr_thread_mutex_lock(req->mutex);
+
     while (!req->done) {
-        apr_thread_cond_wait(req->cond, req->mutex);
+        apr_interval_time_t wait = MODRB_WAIT_TICK;
+
+        if (!req->claimed) {
+            apr_time_t now = apr_time_now();
+
+            if (modrb_vm_stopping() || (deadline != 0 && now >= deadline)) {
+                req->abandoned = 1;
+                break;
+            }
+
+            if (deadline != 0 && deadline - now < wait) {
+                wait = deadline - now;
+            }
+        }
+
+        apr_thread_cond_timedwait(req->cond, req->mutex, wait);
     }
+
+    done = req->done;
+    if (done) {
+        failed = req->failed;
+        status = req->status;
+        result = req->result;
+        len = req->len;
+    }
+
     apr_thread_mutex_unlock(req->mutex);
+    modrb_req_release(req);
 
-    if (req->failed) {
-        return req->status != 0 ? req->status : HTTP_INTERNAL_SERVER_ERROR;
+    if (!done) {
+        ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r,
+                      "mod_rb: no Ruby worker took the request within its "
+                      "budget, or shutting down");
+        return HTTP_SERVICE_UNAVAILABLE;
     }
 
-    r->status = req->status;
+    if (failed) {
+        return status != 0 ? status : HTTP_INTERNAL_SERVER_ERROR;
+    }
 
-    ap_rwrite(req->result, (int)req->len, r);
+    r->status = status;
+
+    ap_rwrite(result, (int)len, r);
 
     return OK;
 }

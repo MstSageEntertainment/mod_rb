@@ -146,12 +146,42 @@ static const char *modrb_raw_rest(request_rec *r, int nsegs) {
 }
 
 /*
- * SCRIPT_NAME is the mount, matched against the decoded r->uri exactly as
- * <Location> matched it. PATH_INFO is the raw remainder the client sent, but
- * only when decoding it gives back the decoded remainder; otherwise (dot
- * segments, merged slashes, rewrites) it is the decoded remainder
- * re-encoded. Either way SCRIPT_NAME + decode(PATH_INFO) == r->uri, and the
- * app decodes PATH_INFO exactly once.
+ * The mount's canonical percent-encoding: ap_escape_uri escapes every byte
+ * outside ASCII letters, digits and $-_.+!*'(),:;@&=/~ (gen_test_char.c:120,
+ * util.c:2090), so the result is always ASCII, but writes lowercase hex
+ * (util.c:2020). RFC 3986 2.1 says producers should use uppercase, and Rails'
+ * normalize_path uppercases PATH_INFO, so lowercase here would give apps URLs
+ * of mixed case; uppercase the two characters after each '%'. Every '%' in
+ * ap_escape_uri's output is one it produced (a literal '%' in the mount is
+ * already %25).
+ */
+static const char *modrb_escape_mount(apr_pool_t *p, const char *mount) {
+    char *esc = ap_escape_uri(p, mount);
+    char *s;
+
+    for (s = esc; *s != '\0'; s++) {
+        if (*s == '%' && s[1] != '\0' && s[2] != '\0') {
+            s[1] = (char)apr_toupper(s[1]);
+            s[2] = (char)apr_toupper(s[2]);
+            s += 2;
+        }
+    }
+
+    return esc;
+}
+
+/*
+ * The mount is matched against the decoded r->uri exactly as <Location>
+ * matched it, and SCRIPT_NAME is the mount's canonical percent-encoding
+ * (modrb_escape_mount: ap_escape_uri, uppercase hex), whatever spelling the
+ * client used (finding 10): like Rack::URLMap, which sets SCRIPT_NAME to its
+ * configured location (urlmap.rb:73), so URLs an app builds from it are
+ * valid and SCRIPT_NAME is always ASCII.
+ * PATH_INFO is the raw remainder the client sent, but only when decoding it
+ * gives back the decoded remainder; otherwise (dot segments, merged
+ * slashes, rewrites) it is the decoded remainder re-encoded. Either way
+ * decode(SCRIPT_NAME) + decode(PATH_INFO) == r->uri, both are
+ * percent-encoded ASCII, and the app decodes each exactly once.
  */
 static void modrb_env_path(VALUE env, request_rec *r) {
     modrb_dir_cfg_t *cfg;
@@ -171,7 +201,7 @@ static void modrb_env_path(VALUE env, request_rec *r) {
     if (mount != NULL && strncmp(r->uri, mount, strlen(mount)) == 0) {
         const char *s;
 
-        script_name = mount;
+        script_name = modrb_escape_mount(r->pool, mount);
         decoded_rest = r->uri + strlen(mount);
 
         for (s = mount; *s != '\0'; s++) {

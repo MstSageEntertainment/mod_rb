@@ -72,6 +72,13 @@ static VALUE modrb_full_message(VALUE err) {
     return rb_funcall(err, rb_intern("full_message"), 0);
 }
 
+/* "Class: message", for one-line logs of exceptions mod_rb ignores. */
+static VALUE modrb_exc_text(VALUE err) {
+    return rb_sprintf("%" PRIsVALUE ": %" PRIsVALUE,
+                      rb_class_name(rb_obj_class(err)),
+                      rb_funcall(err, rb_intern("message"), 0));
+}
+
 /*
  * Shared by the workers and the VM thread (a failed app load). It uses
  * modrb_protect: on a worker, a kill that lands while the message is being
@@ -268,6 +275,39 @@ static VALUE modrb_worker_exit(VALUE arg) {
 }
 
 /*
+ * A worker caught an exception raised into it outside a request (another
+ * thread's Thread#raise; usually stale, meant for a request that has
+ * finished). Log it as one line and clear it, so the worker keeps serving.
+ * Formatting runs Ruby code, so it goes through modrb_protect: another raise
+ * there gives "(could not format exception)", a kill ends the thread.
+ */
+static void modrb_worker_ignored(modrb_worker_t *w, const char *when) {
+    VALUE err = rb_errinfo();
+    VALUE text = Qnil;
+    int state = 0;
+
+    if (rb_obj_is_kind_of(err, rb_eException)) {
+        text = modrb_protect(modrb_exc_text, err, &state);
+    }
+
+    if (!state && RB_TYPE_P(text, T_STRING)) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
+                     "mod_rb: worker %d ignored an exception raised into it "
+                     "%s: %.*s",
+                     w->index, when, (int)RSTRING_LEN(text),
+                     RSTRING_PTR(text));
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
+                     "mod_rb: worker %d ignored an exception raised into it "
+                     "%s: (could not format exception)",
+                     w->index, when);
+    }
+
+    RB_GC_GUARD(text);
+    rb_set_errinfo(Qnil);
+}
+
+/*
  * Backstop for kills swallowed somewhere modrb_protect does not reach (a C
  * extension's own rb_protect, say): is this worker's thread marked as
  * killed? Thread#status is "aborting" exactly when a running thread has
@@ -289,6 +329,58 @@ static int modrb_thread_aborting(void) {
            memcmp(RSTRING_PTR(s), "aborting", 8) == 0;
 }
 
+static VALUE modrb_aborting_body(VALUE unused) {
+    return modrb_thread_aborting() ? Qtrue : Qfalse;
+}
+
+/*
+ * Run the backstop; if the thread is marked as killed, log it and set the
+ * exit reason, and the caller returns from the loop. The Thread#status call
+ * has interrupt checks of its own, so it runs under modrb_protect: a stray
+ * raise delivered there is logged and survived like any idle raise, and the
+ * check runs again; a kill delivered there ends the thread. Each pass
+ * consumes one pending interrupt, so the loop ends.
+ */
+static int modrb_worker_retire_if_killed(modrb_worker_t *w, const char *when) {
+    for (;;) {
+        int state = 0;
+        VALUE aborting = modrb_protect(modrb_aborting_body, Qnil, &state);
+
+        if (state != 0) {
+            modrb_worker_ignored(w, "while checking its status");
+            continue;
+        }
+
+        if (!RTEST(aborting)) {
+            return 0;
+        }
+
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
+                     "mod_rb: worker %d found marked as killed %s (a kill "
+                     "was swallowed); replacing it",
+                     w->index, when);
+        w->exit_reason = "retired: marked as killed";
+
+        return 1;
+    }
+}
+
+/*
+ * The queue wait. Ruby checks for interrupts before and after the blocking
+ * call (thread.c rb_nogvl), so a Thread#raise into an idle worker lands here,
+ * possibly after a request was popped: that is in w->current and pop_rc says
+ * so, whatever the caller catches.
+ */
+static VALUE modrb_pop_body(VALUE arg) {
+    modrb_worker_t *w = (modrb_worker_t *)arg;
+
+    w->pop_rc = MODRB_POP_INTERRUPTED;
+    rb_thread_call_without_gvl(modrb_queue_pop, w, modrb_queue_unblock,
+                               w->vm);
+
+    return Qnil;
+}
+
 static VALUE modrb_worker_loop(VALUE arg) {
     modrb_worker_t *w = (modrb_worker_t *)arg;
     modrb_vm_t *vm = w->vm;
@@ -300,9 +392,22 @@ static VALUE modrb_worker_loop(VALUE arg) {
         int failed;
         VALUE v;
 
-        w->pop_rc = MODRB_POP_INTERRUPTED;
-        req = rb_thread_call_without_gvl(modrb_queue_pop, w,
-                                         modrb_queue_unblock, vm);
+        /* A raise into the idle worker is logged and survived; a request
+         * popped before it landed is still served. A kill is re-thrown and
+         * ends the thread; its exit handler requeues an unclaimed request. */
+        modrb_protect(modrb_pop_body, (VALUE)w, &state);
+
+        if (state != 0) {
+            modrb_worker_ignored(w, "while idle");
+            state = 0;
+
+            if (modrb_worker_retire_if_killed(w, "after an ignored "
+                                                 "exception")) {
+                return Qnil;
+            }
+        }
+
+        req = w->current;
 
         if (w->pop_rc == MODRB_POP_STOP) {
             w->exit_reason = "the request queue was terminated";
@@ -359,12 +464,7 @@ static VALUE modrb_worker_loop(VALUE arg) {
         w->current = NULL;
         modrb_req_release(req);
 
-        if (modrb_thread_aborting()) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                         "mod_rb: worker %d found marked as killed after a "
-                         "request (a kill was swallowed); replacing it",
-                         w->index);
-            w->exit_reason = "retired: marked as killed";
+        if (modrb_worker_retire_if_killed(w, "after a request")) {
             return Qnil;
         }
     }
@@ -527,12 +627,6 @@ static VALUE modrb_sup_wait_body(VALUE arg) {
  */
 static VALUE modrb_create_body(VALUE arg) {
     return rb_thread_create(modrb_worker_main, (void *)arg);
-}
-
-static VALUE modrb_exc_text(VALUE err) {
-    return rb_sprintf("%" PRIsVALUE ": %" PRIsVALUE,
-                      rb_class_name(rb_obj_class(err)),
-                      rb_funcall(err, rb_intern("message"), 0));
 }
 
 /*

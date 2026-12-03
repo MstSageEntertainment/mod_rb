@@ -105,10 +105,19 @@ void modrb_log_exception(server_rec *s, const char *what) {
     VALUE err = rb_errinfo();
     VALUE msg = modrb_protect(modrb_full_message, err, &state);
 
-    ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "mod_rb: %s: %s", what,
-                 (state || !RB_TYPE_P(msg, T_STRING))
-                     ? "(could not format exception)"
-                     : RSTRING_PTR(msg));
+    /* %.*s with RSTRING_LEN, as at every other log site: the C API does
+     * not promise a NUL after a String's bytes (extension.rdoc, RSTRING_PTR:
+     * "may not be NUL-terminated"; string.c str_new_static), and an
+     * exception class may override full_message. */
+    if (state || !RB_TYPE_P(msg, T_STRING)) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
+                     "mod_rb: %s: (could not format exception)", what);
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "mod_rb: %s: %.*s", what,
+                     (int)RSTRING_LEN(msg), RSTRING_PTR(msg));
+    }
+
+    RB_GC_GUARD(msg);
     rb_set_errinfo(Qnil);
 }
 
@@ -451,6 +460,7 @@ static void modrb_worker_ignored(modrb_worker_t *w, const char *when) {
 static int modrb_thread_aborting(void) {
     static ID id_status;
     VALUE s;
+    int aborting;
 
     if (id_status == 0) {
         id_status = rb_intern("status");
@@ -458,8 +468,11 @@ static int modrb_thread_aborting(void) {
 
     s = rb_funcall(rb_thread_current(), id_status, 0);
 
-    return RB_TYPE_P(s, T_STRING) && RSTRING_LEN(s) == 8 &&
-           memcmp(RSTRING_PTR(s), "aborting", 8) == 0;
+    aborting = RB_TYPE_P(s, T_STRING) && RSTRING_LEN(s) == 8 &&
+               memcmp(RSTRING_PTR(s), "aborting", 8) == 0;
+    RB_GC_GUARD(s);
+
+    return aborting;
 }
 
 static VALUE modrb_aborting_body(VALUE unused) {
@@ -589,6 +602,8 @@ static VALUE modrb_worker_loop(VALUE arg) {
         } else {
             req->len = RSTRING_LEN(v);
             req->result = apr_pstrmemdup(req->pool, RSTRING_PTR(v), req->len);
+            /* A volatile read, not a Ruby call: fine under req->mutex. */
+            RB_GC_GUARD(v);
         }
 
         req->done = 1;

@@ -55,6 +55,15 @@ static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
         return apr_pstrcat(cmd->pool, "RubyApp: invalid path ", path, NULL);
     }
 
+    /* Rack's own rule (Rack::Builder.parse_file): exactly ".ru". */
+    {
+        apr_size_t n = strlen(cfg->app_path);
+
+        cfg->app_kind = n >= 3 && strcmp(cfg->app_path + n - 3, ".ru") == 0
+                            ? MODRB_APP_RACKUP
+                            : MODRB_APP_RUBY;
+    }
+
     return NULL;
 }
 
@@ -404,7 +413,7 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
         app_path = NULL;
     }
 
-    modrb_vm_start(p, s, app_path, cfg->threads);
+    modrb_vm_start(p, s, app_path, cfg->app_kind, cfg->threads);
 }
 
 static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {

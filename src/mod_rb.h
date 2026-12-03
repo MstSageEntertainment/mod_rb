@@ -41,6 +41,9 @@ struct modrb_worker;
 /*
  * One RubyEnv or RubyPassEnv entry. value may be a secret: it is never
  * logged or put into an error message; name, directive and file:line may be.
+ * The one deliberate exception is BUNDLE_GEMFILE: the config.ru startup
+ * notice logs the Gemfile path even when it came from RubyEnv or
+ * RubyPassEnv, because it is a path and Bundler prints it anyway.
  */
 typedef struct {
     const char *name;
@@ -50,8 +53,20 @@ typedef struct {
     int line;
 } modrb_env_t;
 
+/*
+ * How RubyApp is loaded, decided at config time by the path's suffix with
+ * the same rule as Rack::Builder.parse_file: ending in exactly ".ru"
+ * (case-sensitive) is a rackup file, anything else a Ruby file that
+ * evaluates to the app.
+ */
+enum {
+    MODRB_APP_RUBY = 0, /* a Ruby file whose value is the app */
+    MODRB_APP_RACKUP    /* a config.ru, through Rack::Builder.parse_file */
+};
+
 typedef struct {
     const char *app_path;
+    int app_kind; /* MODRB_APP_RUBY or MODRB_APP_RACKUP */
     int threads;
     apr_array_header_t *env; /* of modrb_env_t, in config order */
 } modrb_srv_cfg_t;
@@ -73,6 +88,7 @@ typedef struct {
     int threads;
     apr_queue_t *queue;
     const char *app_path;
+    int app_kind;
     int app_loaded;
     volatile apr_uint32_t stopping;
     /* Set while no worker is alive (replacement deferred); clears when one
@@ -126,7 +142,7 @@ void modrb_req_release(modrb_req_t *req);
 
 /* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
-                    int threads);
+                    int app_kind, int threads);
 void modrb_log_versions(server_rec *s);
 
 #endif

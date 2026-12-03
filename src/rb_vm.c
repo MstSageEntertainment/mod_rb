@@ -112,10 +112,104 @@ void modrb_log_exception(server_rec *s, const char *what) {
     rb_set_errinfo(Qnil);
 }
 
+/*
+ * config.ru mode, step 1: which Gemfile, before anything is required.
+ * BUNDLE_GEMFILE wins when set (RubyEnv/RubyPassEnv, or httpd's environment).
+ * Otherwise Bundler's own names and order (gems.rb, then Gemfile; bundler
+ * shared_helpers.rb find_gemfile), in config.ru's own directory only, not
+ * the working directory (only wherever httpd was started; the service's is
+ * httpd's install directory). The search deliberately does not go upward as
+ * Bundler's does: a Gemfile is Ruby code that bundler/setup runs inside
+ * httpd, so searching parent directories would let anyone who can create a
+ * file in a parent of the app run code in the server whenever the app has no
+ * Gemfile of its own. What is found goes into BUNDLE_GEMFILE, so the app's
+ * own bundler/setup (Rails' boot.rb uses ||=) sees the same file.
+ * Returns [gemfile or nil, where it came from, working directory].
+ */
+static const char modrb_rackup_find_src[] =
+    "lambda do |path|\n"
+    "  given = ENV['BUNDLE_GEMFILE']\n"
+    "  next [given, 'BUNDLE_GEMFILE', Dir.pwd] if given && !given.empty?\n"
+    "  dir = File.dirname(File.expand_path(path))\n"
+    "  found = ['gems.rb', 'Gemfile'].map { |n| File.join(dir, n) }\n"
+    "                                .find { |f| File.file?(f) }\n"
+    "  ENV['BUNDLE_GEMFILE'] = found if found\n"
+    "  [found, 'in the config.ru directory', Dir.pwd]\n"
+    "end\n";
+
+/*
+ * config.ru mode, step 2: the bundle before anything from rack, so rack and
+ * everything else resolve inside it (as finding 21 showed, requiring first
+ * activates the newest installed gem, which a lock may refuse). Rack 3 is
+ * required: rack 2's Rack::Builder.parse_file returns [app, options]
+ * (rack 2.2.26 builder.rb:107) where rack 3 returns the app (rack 3.2.9
+ * builder.rb:110), and mod_rb builds a Rack 3 environment. Requires go
+ * through Kernel#require (RubyGems), as everywhere in an app.
+ */
+static const char modrb_rackup_load_src[] =
+    "lambda do |path, bundled|\n"
+    "  require 'bundler/setup' if bundled\n"
+    "  require 'rack'\n"
+    "  if Rack::RELEASE.split('.').first.to_i < 3\n"
+    "    raise \"config.ru mode needs rack 3 or later; found rack \" \\\n"
+    "          \"#{Rack::RELEASE} (rack 2's Rack::Builder.parse_file \" \\\n"
+    "          'returns [app, options])'\n"
+    "  end\n"
+    "  require 'rack/builder'\n"
+    "  Rack::Builder.parse_file(path)\n"
+    "end\n";
+
+static VALUE modrb_load_rackup(modrb_vm_t *vm, VALUE path) {
+    ID id_call = rb_intern("call");
+    VALUE find = rb_eval_string(modrb_rackup_find_src);
+    VALUE load = rb_eval_string(modrb_rackup_load_src);
+    VALUE found = rb_funcall(find, id_call, 1, path);
+    VALUE gemfile = rb_ary_entry(found, 0);
+    VALUE source = rb_ary_entry(found, 1);
+    VALUE pwd = rb_ary_entry(found, 2);
+    VALUE app;
+
+    /* Logged before loading, so a relative-path or bundle problem in the
+     * load has the working directory and Gemfile next to it. */
+    if (NIL_P(gemfile)) {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                     "mod_rb: config.ru mode: %s; Gemfile: none; working "
+                     "directory: %.*s",
+                     vm->app_path, (int)RSTRING_LEN(pwd), RSTRING_PTR(pwd));
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                     "mod_rb: config.ru mode: %s; Gemfile: %.*s (%.*s); "
+                     "working directory: %.*s",
+                     vm->app_path, (int)RSTRING_LEN(gemfile),
+                     RSTRING_PTR(gemfile), (int)RSTRING_LEN(source),
+                     RSTRING_PTR(source), (int)RSTRING_LEN(pwd),
+                     RSTRING_PTR(pwd));
+    }
+
+    app = rb_funcall(load, id_call, 2, path, NIL_P(gemfile) ? Qfalse : Qtrue);
+
+    RB_GC_GUARD(find);
+    RB_GC_GUARD(load);
+    RB_GC_GUARD(found);
+
+    return app;
+}
+
+/*
+ * Load RubyApp (VM thread, inside rb_protect). A Ruby file is evaluated at
+ * top level and its value is the app; a config.ru goes through
+ * modrb_load_rackup.
+ */
 static VALUE modrb_load_app(VALUE arg) {
-    const char *path = (const char *)arg;
-    VALUE src =
-        rb_funcall(rb_cFile, rb_intern("read"), 1, rb_str_new_cstr(path));
+    modrb_vm_t *vm = (modrb_vm_t *)arg;
+    const char *path = vm->app_path;
+    VALUE src;
+
+    if (vm->app_kind == MODRB_APP_RACKUP) {
+        return modrb_load_rackup(vm, rb_str_new_cstr(path));
+    }
+
+    src = rb_funcall(rb_cFile, rb_intern("read"), 1, rb_str_new_cstr(path));
 
     return rb_funcall(Qnil, rb_intern("eval"), 4, src,
                       rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")),
@@ -515,7 +609,6 @@ static VALUE modrb_worker_main(void *data) {
     return rb_ensure(modrb_worker_loop, (VALUE)data, modrb_worker_exit,
                      (VALUE)data);
 }
-
 
 typedef struct {
     modrb_vm_t *vm;
@@ -935,7 +1028,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                          "mod_rb: no RubyApp configured");
         } else {
             int state = 0;
-            VALUE app = rb_protect(modrb_load_app, (VALUE)vm->app_path, &state);
+            VALUE app = rb_protect(modrb_load_app, (VALUE)vm, &state);
 
             if (state) {
                 modrb_log_exception(vm->s, "loading app");
@@ -1038,7 +1131,7 @@ static apr_status_t modrb_vm_stop(void *data) {
 }
 
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
-                    int threads) {
+                    int app_kind, int threads) {
     modrb_vm_t *vm = apr_pcalloc(p, sizeof(*vm));
     int depth = 0;
 
@@ -1046,6 +1139,7 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
     vm->pool = p;
     vm->threads = threads > 0 ? threads : MODRB_THREADS_DEFAULT;
     vm->app_path = app_path;
+    vm->app_kind = app_kind;
 
     apr_thread_mutex_create(&vm->mutex, APR_THREAD_MUTEX_DEFAULT, p);
     apr_thread_cond_create(&vm->cond, p);

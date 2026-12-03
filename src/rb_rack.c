@@ -1,4 +1,4 @@
-/* mod_rb - the  Rack protocol: request environment, resposne, body. */
+/* mod_rb - the Rack protocol: request environment, response, body. */
 
 #include "rb_internal.h"
 

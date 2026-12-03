@@ -45,13 +45,15 @@ static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
  * ends by emptying the calling thread's mask (signal.c:1591, :740), so the
  * VM thread and every Ruby thread it creates would take them. Ruby also
  * installs its own handler for each of these that is SIG_DFL at ruby_init
- * (signal.c:1447-1461); it keeps any other. So: block the set on the VM
- * thread before ruby_init and again right after it, before any worker
- * exists (workers and app threads inherit the mask), and after the app
- * load undo only what Ruby did: a signal whose handler is still Ruby's
- * (taken in ruby_init, or trapped by the app since) gets back the handler
- * it had right before ruby_init. Any other handler is left alone (event
- * installs its own after child_init, event.c:1732, :2765).
+ * (signal.c:1447-1461); it keeps any other, including mod_rb's signal
+ * trampolines (installed in child_init on the main thread, mod_rb.c,
+ * finding 25). So: block the set on the VM thread before ruby_init and
+ * again right after it, before any worker exists (workers and app threads
+ * inherit the mask); right after ruby_init give back what Ruby took, so no
+ * signal is Ruby's during the app load; after the load give back any
+ * signal whose handler is Ruby's again (an app's trap). Each gets the
+ * handler it had right before ruby_init; any other handler is left alone
+ * (event installs its own after child_init, event.c:1732, :2765).
  */
 static const int modrb_sigs[] = {SIGINT,  SIGHUP,  SIGQUIT, SIGTERM,
                                  SIGALRM, SIGUSR1, SIGUSR2, SIGWINCH};
@@ -92,21 +94,35 @@ static void modrb_sig_record_into(struct sigaction *into) {
     }
 }
 
-/* After the app load: give back every signal whose handler is still
- * Ruby's, i.e. one ruby_init installed in place of another. */
-static void modrb_sig_restore(modrb_vm_t *vm) {
-    void *ruby_handlers[MODRB_NSIGS];
-    int n_ruby = 0;
-    int i, j;
+/* Ruby's handlers: those ruby_init installed in place of another. */
+static void *modrb_ruby_handlers[MODRB_NSIGS];
+static int modrb_n_ruby;
+
+/* Right after ruby_init: give back every signal Ruby took (routine: each
+ * that was SIG_DFL), so none is Ruby's during the app load (finding 25). */
+static void modrb_sig_give_back_startup(modrb_vm_t *vm) {
+    int i;
 
     for (i = 0; i < MODRB_NSIGS; i++) {
         void *before = modrb_sig_handler_of(&modrb_sig_record.before[i]);
         void *after = modrb_sig_handler_of(&modrb_sig_record.after[i]);
 
         if (after != before) {
-            ruby_handlers[n_ruby++] = after;
+            modrb_ruby_handlers[modrb_n_ruby++] = after;
+            sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
+            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
+                         "mod_rb: gave SIG%s back to httpd (Ruby took it at "
+                         "startup)",
+                         modrb_sig_names[i]);
         }
     }
+}
+
+/* After the app load: give back every signal whose handler is Ruby's
+ * again, i.e. one the app trapped while loading. Any other handler is
+ * left alone. */
+static void modrb_sig_give_back_app(modrb_vm_t *vm) {
+    int i, j;
 
     for (i = 0; i < MODRB_NSIGS; i++) {
         struct sigaction now;
@@ -119,19 +135,13 @@ static void modrb_sig_restore(modrb_vm_t *vm) {
             continue;
         }
 
-        for (j = 0; j < n_ruby; j++) {
-            if (h == ruby_handlers[j]) {
-                /* ruby_init took it (routine: every signal that was
-                 * SIG_DFL), or the app trapped it while loading. */
-                int by_app = modrb_sig_handler_of(&modrb_sig_record.after[i]) ==
-                             modrb_sig_handler_of(&modrb_sig_record.before[i]);
-
+        for (j = 0; j < modrb_n_ruby; j++) {
+            if (h == modrb_ruby_handlers[j]) {
                 sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
-                ap_log_error(APLOG_MARK, by_app ? APLOG_NOTICE : APLOG_DEBUG, 0,
-                             vm->s, "mod_rb: gave SIG%s back to httpd (%s)",
-                             modrb_sig_names[i],
-                             by_app ? "the app trapped it while loading"
-                                    : "Ruby took it at startup");
+                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                             "mod_rb: gave SIG%s back to httpd (the app "
+                             "trapped it while loading)",
+                             modrb_sig_names[i]);
                 break;
             }
         }
@@ -1115,11 +1125,11 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
 
 #ifndef WIN32
         modrb_sig_record_into(modrb_sig_record.after);
-        /* Required, not advisory: Init_signal has just emptied this
-         * thread's mask, and every worker inherits it. A process signal
-         * taken by a Ruby thread would run httpd's handler there; under
-         * prefork that is just_die, whose pool cleanup joins the VM
-         * thread: a deadlock on the VM thread or a worker (finding 17). */
+        modrb_sig_give_back_startup(vm);
+        /* Init_signal has just emptied this thread's mask, and every worker
+         * inherits it. A process signal is then forwarded to the main
+         * thread by mod_rb's trampoline (finding 25), but blocking keeps it
+         * off Ruby threads (no EINTR, no forwarding hop) (finding 17). */
         modrb_sig_block_self();
 #endif
 
@@ -1213,7 +1223,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
          * again too: an app load that ran a process (Bundler, Rails) has
          * emptied this thread's mask (see modrb_worker_loop), and the
          * workers inherit it. */
-        modrb_sig_restore(vm);
+        modrb_sig_give_back_app(vm);
         modrb_sig_block_self();
 #endif
 

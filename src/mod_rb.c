@@ -486,9 +486,126 @@ static int modrb_app_dir_apply(apr_pool_t *p, server_rec *s,
     return 1;
 }
 
+#ifndef _WIN32
+#include <signal.h>
+#include <pthread.h>
+
+/*
+ * The signal trampoline (finding 25). A Ruby thread can end up with httpd's
+ * signals unblocked (Ruby's vfork path empties the caller's mask), and
+ * under prefork a process-directed SIGTERM run there as just_die joins the
+ * VM thread, which waits for that Ruby thread: a deadlock. So for each
+ * signal of the set that has a handler function when mod_rb's child_init
+ * runs (the MPM's, or a module's whose child_init ran earlier), mod_rb
+ * keeps that handler and installs this trampoline in its place: on the
+ * main thread it runs the saved handler; on any other thread only a signal
+ * aimed at that thread on purpose (si_code SI_TKILL: tgkill, tkill,
+ * pthread_kill) runs it there, and every other one is sent on to the main
+ * thread, where it stays pending until that thread can take it. Process-
+ * wide signals come with several codes on Linux 6.18: SI_USER from kill()
+ * (signal.c:3939), SI_KERNEL from alarm()/setitimer(ITIMER_REAL) and a
+ * terminal's Ctrl+C (SEND_SIG_PRIV, signal.c:1105-1109; itimer.c:182;
+ * n_tty.c:1055), SI_TIMER from a POSIX timer (posix-timers.c:530), SI_QUEUE
+ * from sigqueue. A SIGEV_THREAD_ID timer is thread-directed but also SI_TIMER
+ * (posix-timers.c:524-525), so it is forwarded too: Linux-only, rare, and
+ * running on the main thread is the safer default.
+ *
+ * Installed here, on the main thread, before the VM thread exists: no other
+ * thread of this child can change a handler in between, and a module whose
+ * child_init runs later simply replaces the trampoline (it wins, as it
+ * would without mod_rb). ruby_init keeps the trampolines (it replaces only
+ * SIG_DFL handlers, signal.c:1458).
+ *
+ * Async-signal-safety: only pthread_self and pthread_kill (listed in
+ * signal-safety(7) since POSIX.1-2008 TC1), reads of data written before
+ * the handler was installed, the saved handler itself (it was going to run
+ * in signal context anyway), and errno saved and restored. pthread_equal is
+ * not on that list; it is a value comparison in glibc, and the alternative,
+ * a thread-local "main thread" flag, is worse in a dlopen'd module, where
+ * reading it can go through __tls_get_addr.
+ */
+static const int modrb_tramp_sigs[] = {SIGINT,  SIGHUP,  SIGQUIT, SIGTERM,
+                                       SIGALRM, SIGUSR1, SIGUSR2, SIGWINCH};
+static const char *const modrb_tramp_names[] = {
+    "INT", "HUP", "QUIT", "TERM", "ALRM", "USR1", "USR2", "WINCH"};
+#define MODRB_TRAMP_N                                                          \
+    ((int)(sizeof(modrb_tramp_sigs) / sizeof(modrb_tramp_sigs[0])))
+
+static struct sigaction modrb_tramp_saved[MODRB_TRAMP_N];
+static pthread_t modrb_tramp_main;
+
+static void modrb_tramp(int sig, siginfo_t *si, void *uc) {
+    int saved_errno = errno;
+    int i;
+
+    for (i = 0; i < MODRB_TRAMP_N; i++) {
+        if (modrb_tramp_sigs[i] == sig) {
+            break;
+        }
+    }
+
+    if (i < MODRB_TRAMP_N) {
+        const struct sigaction *sa = &modrb_tramp_saved[i];
+
+        if (!pthread_equal(pthread_self(), modrb_tramp_main) &&
+            (si == NULL || si->si_code != SI_TKILL)) {
+            pthread_kill(modrb_tramp_main, sig);
+        } else if (sa->sa_flags & SA_SIGINFO) {
+            sa->sa_sigaction(sig, si, uc);
+        } else if (sa->sa_handler != SIG_DFL && sa->sa_handler != SIG_IGN) {
+            sa->sa_handler(sig);
+        }
+    }
+
+    errno = saved_errno;
+}
+
+static int modrb_has_function(const struct sigaction *sa) {
+    if (sa->sa_flags & SA_SIGINFO) {
+        return sa->sa_sigaction != NULL;
+    }
+
+    return sa->sa_handler != SIG_DFL && sa->sa_handler != SIG_IGN;
+}
+
+static void modrb_tramp_install(server_rec *s) {
+    int i;
+
+    modrb_tramp_main = pthread_self();
+
+    for (i = 0; i < MODRB_TRAMP_N; i++) {
+        struct sigaction cur;
+        struct sigaction t;
+
+        if (sigaction(modrb_tramp_sigs[i], NULL, &cur) != 0 ||
+            !modrb_has_function(&cur)) {
+            continue; /* SIG_DFL, SIG_IGN: no handler to protect */
+        }
+
+        modrb_tramp_saved[i] = cur;
+
+        memset(&t, 0, sizeof(t));
+        t.sa_sigaction = modrb_tramp;
+        t.sa_mask = cur.sa_mask;
+        t.sa_flags = SA_SIGINFO |
+                     (cur.sa_flags & (SA_RESTART | SA_ONSTACK | SA_NODEFER));
+        sigaction(modrb_tramp_sigs[i], &t, NULL);
+
+        ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, s,
+                     "mod_rb: signal trampoline for SIG%s",
+                     modrb_tramp_names[i]);
+    }
+}
+#endif /* ifndef _WIN32 */
+
 static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
     const char *app_path = cfg->app_path;
+
+#ifndef _WIN32
+    /* Before the VM thread exists (finding 25). */
+    modrb_tramp_install(s);
+#endif
 
     if (!modrb_env_apply(p, s, cfg) && app_path != NULL) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,

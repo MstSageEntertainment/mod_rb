@@ -34,6 +34,109 @@ static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
         return false;
     }
 }
+#else /* not WIN32 */
+#include <signal.h>
+#include <pthread.h>
+
+/*
+ * httpd's process signals stay httpd's (finding 17). The MPMs block every
+ * signal before child_init so that threads created there cannot take the
+ * MPM's signals (event.c:2668-2674, prefork.c:478-491), but Init_signal
+ * ends by emptying the calling thread's mask (signal.c:1591, :740), so the
+ * VM thread and every Ruby thread it creates would take them. Ruby also
+ * installs its own handler for each of these that is SIG_DFL at ruby_init
+ * (signal.c:1447-1461); it keeps any other. So: block the set on the VM
+ * thread before ruby_init and again right after it, before any worker
+ * exists (workers and app threads inherit the mask), and after the app
+ * load undo only what Ruby did: a signal whose handler is still Ruby's
+ * (taken in ruby_init, or trapped by the app since) gets back the handler
+ * it had right before ruby_init. Any other handler is left alone (event
+ * installs its own after child_init, event.c:1732, :2765).
+ */
+static const int modrb_sigs[] = {SIGINT,  SIGHUP,  SIGQUIT, SIGTERM,
+                                 SIGALRM, SIGUSR1, SIGUSR2, SIGWINCH};
+static const char *const modrb_sig_names[] = {"INT",  "HUP",  "QUIT", "TERM",
+                                              "ALRM", "USR1", "USR2", "WINCH"};
+#define MODRB_NSIGS ((int)(sizeof(modrb_sigs) / sizeof(modrb_sigs[0])))
+
+typedef struct {
+    struct sigaction before[MODRB_NSIGS]; /* right before ruby_init */
+    struct sigaction after[MODRB_NSIGS];  /* right after it */
+} modrb_sig_record_t;
+
+static modrb_sig_record_t modrb_sig_record;
+
+static void *modrb_sig_handler_of(const struct sigaction *sa) {
+    return (sa->sa_flags & SA_SIGINFO) ? (void *)sa->sa_sigaction
+                                       : (void *)sa->sa_handler;
+}
+
+static void modrb_sig_block_self(void) {
+    sigset_t set;
+    int i;
+
+    sigemptyset(&set);
+
+    for (i = 0; i < MODRB_NSIGS; i++) {
+        sigaddset(&set, modrb_sigs[i]);
+    }
+
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
+static void modrb_sig_record_into(struct sigaction *into) {
+    int i;
+
+    for (i = 0; i < MODRB_NSIGS; i++) {
+        sigaction(modrb_sigs[i], NULL, &into[i]);
+    }
+}
+
+/* After the app load: give back every signal whose handler is still
+ * Ruby's, i.e. one ruby_init installed in place of another. */
+static void modrb_sig_restore(modrb_vm_t *vm) {
+    void *ruby_handlers[MODRB_NSIGS];
+    int n_ruby = 0;
+    int i, j;
+
+    for (i = 0; i < MODRB_NSIGS; i++) {
+        void *before = modrb_sig_handler_of(&modrb_sig_record.before[i]);
+        void *after = modrb_sig_handler_of(&modrb_sig_record.after[i]);
+
+        if (after != before) {
+            ruby_handlers[n_ruby++] = after;
+        }
+    }
+
+    for (i = 0; i < MODRB_NSIGS; i++) {
+        struct sigaction now;
+        void *h;
+
+        sigaction(modrb_sigs[i], NULL, &now);
+        h = modrb_sig_handler_of(&now);
+
+        if (h == modrb_sig_handler_of(&modrb_sig_record.before[i])) {
+            continue;
+        }
+
+        for (j = 0; j < n_ruby; j++) {
+            if (h == ruby_handlers[j]) {
+                /* ruby_init took it (routine: every signal that was
+                 * SIG_DFL), or the app trapped it while loading. */
+                int by_app = modrb_sig_handler_of(&modrb_sig_record.after[i]) ==
+                             modrb_sig_handler_of(&modrb_sig_record.before[i]);
+
+                sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
+                ap_log_error(APLOG_MARK, by_app ? APLOG_NOTICE : APLOG_DEBUG, 0,
+                             vm->s, "mod_rb: gave SIG%s back to httpd (%s)",
+                             modrb_sig_names[i],
+                             by_app ? "the app trapped it while loading"
+                                    : "Ruby took it at startup");
+                break;
+            }
+        }
+    }
+}
 #endif /* ifdef WIN32 */
 
 /* The loaded app, set on the VM thread and registered with the GC there;
@@ -538,6 +641,14 @@ static VALUE modrb_worker_loop(VALUE arg) {
         int failed;
         VALUE v;
 
+#ifndef WIN32
+        /* Again before every request: Ruby's vfork path (system, spawn,
+         * backticks, IO.popen) leaves the calling thread with an empty mask
+         * (process.c: the vfork child's sigemptyset at :4007 writes into
+         * the parent's saved mask, restored at :4057) (finding 17). */
+        modrb_sig_block_self();
+#endif
+
         /* A raise into the idle worker is logged and survived; a request
          * popped before it landed is still served. A kill is re-thrown and
          * ends the thread; its exit handler requeues an unclaimed request. */
@@ -987,11 +1098,30 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
     int argc = 1;
     char **argv = argv_storage;
 
+#ifndef WIN32
+    /* Threads Ruby creates inside ruby_init inherit this (finding 17). */
+    modrb_sig_block_self();
+#endif
+
     ruby_sysinit(&argc, &argv);
     {
         RUBY_INIT_STACK;
 
+#ifndef WIN32
+        modrb_sig_record_into(modrb_sig_record.before);
+#endif
+
         ruby_init();
+
+#ifndef WIN32
+        modrb_sig_record_into(modrb_sig_record.after);
+        /* Required, not advisory: Init_signal has just emptied this
+         * thread's mask, and every worker inherits it. A process signal
+         * taken by a Ruby thread would run httpd's handler there; under
+         * prefork that is just_die, whose pool cleanup joins the VM
+         * thread: a deadlock on the VM thread or a worker (finding 17). */
+        modrb_sig_block_self();
+#endif
 
         {
             static char *opt_argv[] = {"mod_rb", "-e", "", NULL};
@@ -1015,11 +1145,16 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             }
         }
 
+        /* stringio and timeout are required after the app loads
+         * (modrb_require_libs), not here: see there.
+         *
+         * Windows only: elsewhere these lines would put Ruby's handler over
+         * prefork's just_die ("DEFAULT" means Ruby's handler, signal.c:1239),
+         * and the signals are handled by modrb_sig_restore (finding 17). */
+#ifdef WIN32
         {
             int state = 0;
 
-            /* stringio and timeout are required after the app loads
-             * (modrb_require_libs), not here: see there. */
             rb_eval_string_protect("Signal.trap('INT', 'DEFAULT')\n"
                                    "Signal.trap('TERM', 'DEFAULT')\n",
                                    &state);
@@ -1031,6 +1166,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                 rb_set_errinfo(Qnil);
             }
         }
+#endif /* ifdef WIN32 */
         modrb_rack_init();
 #ifdef WIN32
         SetConsoleCtrlHandler(modrb_console_handler, TRUE);
@@ -1071,6 +1207,15 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                 }
             }
         }
+
+#ifndef WIN32
+        /* Before any worker exists; whether or not the app loaded. Block
+         * again too: an app load that ran a process (Bundler, Rails) has
+         * emptied this thread's mask (see modrb_worker_loop), and the
+         * workers inherit it. */
+        modrb_sig_restore(vm);
+        modrb_sig_block_self();
+#endif
 
         {
             int n = vm->threads;
@@ -1143,7 +1288,9 @@ static apr_status_t modrb_vm_stop(void *data) {
     modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
     apr_queue_term(vm->queue);
 
-    apr_thread_join(&rv, vm->thread);
+    if (vm->thread != NULL) {
+        apr_thread_join(&rv, vm->thread);
+    }
 
     /* No refusal count is lost: log what is still pending (finding 16). */
     modrb_refusals_flush_all(vm->s);
@@ -1177,7 +1324,19 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
                  depth);
 
     apr_queue_create(&vm->queue, depth, p);
-    apr_thread_create(&vm->thread, NULL, modrb_vm_main, vm, p);
+
+    /* Stop and join the VM thread before APR destroys pchild's subpools,
+     * one of which is that thread's own pool: as an ordinary cleanup it ran
+     * after them, so apr_thread_exit destroyed the pool a second time
+     * (finding 23). Registered before the thread starts, so a stop during
+     * the app load (prefork's just_die on the main thread) still stops the
+     * VM in order (finding 17); the supervisor starts with stopping set. */
+    apr_pool_pre_cleanup_register(p, vm, modrb_vm_stop);
+
+    if (apr_thread_create(&vm->thread, NULL, modrb_vm_main, vm, p) !=
+        APR_SUCCESS) {
+        vm->thread = NULL;
+    }
 
     apr_thread_mutex_lock(vm->mutex);
     while (!vm->ready) {
@@ -1186,10 +1345,4 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
     apr_thread_mutex_unlock(vm->mutex);
 
     modrb_vm_set(vm);
-
-    /* Stop and join the VM thread before APR destroys pchild's subpools,
-     * one of which is that thread's own pool: as an ordinary cleanup it ran
-     * after them, so apr_thread_exit destroyed the pool a second time
-     * (finding 23). */
-    apr_pool_pre_cleanup_register(p, vm, modrb_vm_stop);
 }

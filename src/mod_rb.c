@@ -256,7 +256,8 @@ static int modrb_handler(request_rec *r) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
                       rv == APR_EAGAIN
                           ? "mod_rb: request queue full"
-                          : "mod_rb: no Ruby app loaded, or shutting down");
+                          : "mod_rb: no Ruby app loaded, no live Ruby "
+                            "worker, or shutting down");
         modrb_req_release(req); /* the queue never took it */
         modrb_req_release(req);
         return HTTP_SERVICE_UNAVAILABLE;
@@ -270,9 +271,9 @@ static int modrb_handler(request_rec *r) {
 
     /*
      * Wait in ticks. While no worker has claimed the request, give up once
-     * the budget is spent or the VM is stopping. Once claimed, the worker
-     * owns r, so wait for done; with no budget left the tick is the full
-     * second, never zero.
+     * the budget is spent, no worker is alive, or the VM is stopping. Once
+     * claimed, the worker owns r, so wait for done; with no budget left the
+     * tick is the full second, never zero.
      */
     apr_thread_mutex_lock(req->mutex);
 
@@ -282,7 +283,8 @@ static int modrb_handler(request_rec *r) {
         if (!req->claimed) {
             apr_time_t now = apr_time_now();
 
-            if (modrb_vm_stopping() || (deadline != 0 && now >= deadline)) {
+            if (modrb_vm_unavailable() ||
+                (deadline != 0 && now >= deadline)) {
                 req->abandoned = 1;
                 break;
             }
@@ -309,7 +311,7 @@ static int modrb_handler(request_rec *r) {
     if (!done) {
         ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r,
                       "mod_rb: no Ruby worker took the request within its "
-                      "budget, or shutting down");
+                      "budget, no live Ruby worker, or shutting down");
         return HTTP_SERVICE_UNAVAILABLE;
     }
 

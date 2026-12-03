@@ -71,10 +71,17 @@ enum {
     MODRB_POP_STOP         /* the queue was terminated, or a hard error */
 };
 
-typedef struct {
+/*
+ * One worker slot. Only the worker's own thread touches it while that thread
+ * lives; its exit handler hands it to the supervisor last, and from then on
+ * only the supervisor touches it, until it starts a replacement in it.
+ */
+typedef struct modrb_worker {
     modrb_vm_t *vm;
     int index;
     int pop_rc;
+    modrb_req_t *current;    /* popped and not yet released */
+    const char *exit_reason; /* set before a normal return from the loop */
 } modrb_worker_t;
 
 /*
@@ -90,6 +97,9 @@ static void *modrb_queue_pop(void *data) {
     apr_status_t rv = apr_queue_pop(w->vm->queue, &item);
 
     if (rv == APR_SUCCESS) {
+        /* Recorded before the GVL is retaken: if the worker dies at Ruby's
+         * interrupt check right after this call, its exit handler sees it. */
+        w->current = item;
         w->pop_rc = MODRB_POP_ITEM;
         return item;
     }
@@ -106,8 +116,112 @@ static void *modrb_queue_pop(void *data) {
     return NULL;
 }
 
-static VALUE modrb_worker_main(void *data) {
-    modrb_worker_t *w = data;
+/*
+ * Unblocking function for a worker's queue wait (rb_thread_call_without_gvl).
+ * Ruby calls it when another thread interrupts this worker (Thread#kill,
+ * Thread#raise; ruby/thread.h). Ruby does not document which thread calls it
+ * or whether the GVL is held; on 4.0.9 it ran on the interrupting thread with
+ * the GVL held, once per interrupt. This function assumes none of that:
+ *   - no Ruby calls: C and APR only;
+ *   - safe from any thread, with or without the GVL;
+ *   - safe to call any number of times (each call is one more broadcast).
+ * apr_queue_interrupt_all locks the queue mutex, broadcasts not_empty and
+ * not_full, and unlocks; it sets no flag (apr-util 1.6 misc/apr_queue.c).
+ * Every worker blocked in apr_queue_pop wakes and, finding the queue still
+ * empty, returns APR_EINTR and loops; only the target dies, at Ruby's
+ * interrupt check after the call returns. A worker not yet waiting misses
+ * the broadcast; if it then pops a request and dies, its exit handler
+ * requeues it.
+ */
+static void modrb_queue_unblock(void *data) {
+    modrb_vm_t *vm = data;
+
+    apr_queue_interrupt_all(vm->queue);
+}
+
+/*
+ * The worker's exit handler (the ensure half of modrb_worker_main). Runs on
+ * the worker's thread on any exit: a normal return, Thread#kill, or an
+ * exception outside a request; possibly while the thread is being unwound.
+ * It makes no Ruby call (one could be interrupted again), and takes
+ * req->mutex and then vm->sup_mutex, never both at once.
+ *
+ * A request the worker popped but never claimed has had no Ruby run for it,
+ * so it goes back on the queue (at the back; req->queued is untouched, so its
+ * budget keeps counting from arrival). Only if that fails does it get a 503.
+ * A claimed one gets a 500. Whoever clears w->current owns its reference.
+ */
+static VALUE modrb_worker_exit(VALUE arg) {
+    modrb_worker_t *w = (modrb_worker_t *)arg;
+    modrb_vm_t *vm = w->vm;
+    modrb_req_t *req = w->current;
+
+    w->current = NULL;
+
+    if (req != NULL) {
+        int requeue = 0;
+
+        apr_thread_mutex_lock(req->mutex);
+
+        if (!req->done && !req->abandoned) {
+            if (req->claimed) {
+                req->failed = 1;
+                req->status = HTTP_INTERNAL_SERVER_ERROR;
+                req->done = 1;
+                apr_thread_cond_broadcast(req->cond);
+            } else {
+                requeue = 1;
+            }
+        }
+
+        apr_thread_mutex_unlock(req->mutex);
+
+        if (requeue && !apr_atomic_read32(&vm->stopping) &&
+            apr_queue_trypush(vm->queue, req) == APR_SUCCESS) {
+            /* The queue keeps the reference this worker held. */
+            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
+                         "mod_rb: requeued a request popped by worker %d",
+                         w->index);
+        } else {
+            if (requeue) {
+                apr_thread_mutex_lock(req->mutex);
+
+                if (!req->done && !req->abandoned) {
+                    req->failed = 1;
+                    req->status = HTTP_SERVICE_UNAVAILABLE;
+                    req->done = 1;
+                    apr_thread_cond_broadcast(req->cond);
+                }
+
+                apr_thread_mutex_unlock(req->mutex);
+            }
+
+            modrb_req_release(req);
+        }
+    }
+
+    if (w->exit_reason != NULL) {
+        ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
+                     "mod_rb: worker %d exited: %s", w->index,
+                     w->exit_reason);
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                     "mod_rb: worker %d exited: ended by Thread#kill or an "
+                     "exception outside a request",
+                     w->index);
+    }
+
+    /* Last access to w: the supervisor may reuse the slot right away. */
+    apr_thread_mutex_lock(vm->sup_mutex);
+    vm->exited[vm->n_exited++] = w;
+    apr_thread_cond_signal(vm->sup_cond);
+    apr_thread_mutex_unlock(vm->sup_mutex);
+
+    return Qnil;
+}
+
+static VALUE modrb_worker_loop(VALUE arg) {
+    modrb_worker_t *w = (modrb_worker_t *)arg;
     modrb_vm_t *vm = w->vm;
 
     for (;;) {
@@ -118,10 +232,12 @@ static VALUE modrb_worker_main(void *data) {
         VALUE v;
 
         w->pop_rc = MODRB_POP_INTERRUPTED;
-        req = rb_thread_call_without_gvl(modrb_queue_pop, w, NULL, NULL);
+        req = rb_thread_call_without_gvl(modrb_queue_pop, w,
+                                         modrb_queue_unblock, vm);
 
         if (w->pop_rc == MODRB_POP_STOP) {
-            break;
+            w->exit_reason = "the request queue was terminated";
+            return Qnil;
         }
 
         if (w->pop_rc != MODRB_POP_ITEM) {
@@ -135,6 +251,7 @@ static VALUE modrb_worker_main(void *data) {
             apr_thread_mutex_unlock(req->mutex);
             ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
                          "mod_rb: skipped an abandoned request");
+            w->current = NULL;
             modrb_req_release(req);
             continue;
         }
@@ -167,10 +284,226 @@ static VALUE modrb_worker_main(void *data) {
         apr_thread_cond_broadcast(req->cond);
         apr_thread_mutex_unlock(req->mutex);
 
+        w->current = NULL;
         modrb_req_release(req);
     }
+}
 
-    return Qnil;
+/* A worker thread: the request loop, with modrb_worker_exit on any exit. */
+static VALUE modrb_worker_main(void *data) {
+    return rb_ensure(modrb_worker_loop, (VALUE)data, modrb_worker_exit,
+                     (VALUE)data);
+}
+
+static void modrb_vm_drain(modrb_vm_t *vm, int status);
+
+typedef struct {
+    modrb_vm_t *vm;
+    apr_time_t deadline; /* 0: wait for an exit only */
+    modrb_worker_t **batch;
+    int n;
+} modrb_sup_wait_t;
+
+/*
+ * The supervisor's wait, without the GVL; holds vm->sup_mutex only. Returns
+ * when a worker has exited, when kicked (modrb_sup_unblock), or at the
+ * deadline, with the exited workers moved into sw->batch.
+ */
+static void *modrb_sup_wait(void *data) {
+    modrb_sup_wait_t *sw = data;
+    modrb_vm_t *vm = sw->vm;
+    int i;
+
+    apr_thread_mutex_lock(vm->sup_mutex);
+
+    while (vm->n_exited == 0 && !vm->sup_kick) {
+        if (sw->deadline != 0) {
+            apr_time_t now = apr_time_now();
+
+            if (now >= sw->deadline) {
+                break;
+            }
+
+            apr_thread_cond_timedwait(vm->sup_cond, vm->sup_mutex,
+                                      sw->deadline - now);
+        } else {
+            apr_thread_cond_wait(vm->sup_cond, vm->sup_mutex);
+        }
+    }
+
+    for (i = 0; i < vm->n_exited; i++) {
+        sw->batch[i] = vm->exited[i];
+    }
+
+    sw->n = vm->n_exited;
+    vm->n_exited = 0;
+    vm->sup_kick = 0;
+
+    apr_thread_mutex_unlock(vm->sup_mutex);
+
+    return NULL;
+}
+
+/*
+ * Wakes the supervisor's wait: its unblocking function, and the kick from
+ * modrb_vm_stop. Same contract as modrb_queue_unblock: no Ruby calls, any
+ * thread, with or without the GVL, any number of times. The kick is a flag
+ * under sup_mutex, so a wake-up before the wait starts is not lost.
+ */
+static void modrb_sup_unblock(void *data) {
+    modrb_vm_t *vm = data;
+
+    apr_thread_mutex_lock(vm->sup_mutex);
+    vm->sup_kick = 1;
+    apr_thread_cond_broadcast(vm->sup_cond);
+    apr_thread_mutex_unlock(vm->sup_mutex);
+}
+
+/*
+ * Replacement rate: the start times of the last MODRB_RESPAWN_MAX
+ * replacements (0 = unused). A start is allowed when one of them is unused
+ * or older than the window; the next allowed time is the oldest + window.
+ */
+static int modrb_start_allowed(const apr_time_t *starts, apr_time_t now) {
+    int i;
+
+    for (i = 0; i < MODRB_RESPAWN_MAX; i++) {
+        if (starts[i] == 0 ||
+            now - starts[i] >= apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC)) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static apr_time_t modrb_next_start(const apr_time_t *starts) {
+    apr_time_t oldest = starts[0];
+    int i;
+
+    for (i = 1; i < MODRB_RESPAWN_MAX; i++) {
+        if (starts[i] < oldest) {
+            oldest = starts[i];
+        }
+    }
+
+    return oldest + apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC);
+}
+
+static void modrb_start_record(apr_time_t *starts, apr_time_t now) {
+    int oldest = 0;
+    int i;
+
+    for (i = 1; i < MODRB_RESPAWN_MAX; i++) {
+        if (starts[i] < starts[oldest]) {
+            oldest = i;
+        }
+    }
+
+    starts[oldest] = now;
+}
+
+/*
+ * The VM thread after startup: replaces dead workers instead of joining
+ * them (Thread#join would re-raise a worker's exception here). GVL held
+ * except inside modrb_sup_wait. Past MODRB_RESPAWN_MAX replacements in the
+ * window, replacement waits until the window allows it; while no worker is
+ * alive, no_workers is set and requests get 503 at once. Returns once
+ * stopping is set and every worker has exited.
+ */
+static void modrb_supervise(modrb_vm_t *vm, VALUE list) {
+    int n = vm->threads;
+    int live = n;
+    int pending_n = 0;
+    modrb_worker_t **pending = apr_pcalloc(vm->pool, sizeof(*pending) * n);
+    apr_time_t starts[MODRB_RESPAWN_MAX] = {0};
+    apr_time_t deferred_logged = 0;
+    modrb_sup_wait_t sw;
+
+    sw.vm = vm;
+    sw.batch = apr_pcalloc(vm->pool, sizeof(*sw.batch) * n);
+
+    for (;;) {
+        int stopping = apr_atomic_read32(&vm->stopping) != 0;
+        apr_time_t now;
+        int i;
+
+        if (stopping && live == 0) {
+            break;
+        }
+
+        sw.deadline =
+            (!stopping && pending_n > 0) ? modrb_next_start(starts) : 0;
+        sw.n = 0;
+        rb_thread_call_without_gvl(modrb_sup_wait, &sw, modrb_sup_unblock,
+                                   vm);
+
+        stopping = apr_atomic_read32(&vm->stopping) != 0;
+
+        for (i = 0; i < sw.n; i++) {
+            live--;
+
+            if (!stopping) {
+                pending[pending_n++] = sw.batch[i];
+            }
+        }
+
+        if (stopping) {
+            pending_n = 0;
+            continue;
+        }
+
+        now = apr_time_now();
+
+        while (pending_n > 0 && modrb_start_allowed(starts, now)) {
+            modrb_worker_t *w = pending[0];
+
+            for (i = 1; i < pending_n; i++) {
+                pending[i - 1] = pending[i];
+            }
+            pending_n--;
+
+            w->pop_rc = MODRB_POP_INTERRUPTED;
+            w->current = NULL;
+            w->exit_reason = NULL;
+
+            rb_ary_store(list, w->index,
+                         rb_thread_create(modrb_worker_main, w));
+            live++;
+            modrb_start_record(starts, now);
+
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                         "mod_rb: started a replacement for worker %d",
+                         w->index);
+        }
+
+        if (pending_n > 0 &&
+            (deferred_logged == 0 ||
+             now - deferred_logged >=
+                 apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC))) {
+            ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
+                         "mod_rb: replacing %d Ruby worker(s) deferred: %d "
+                         "replacements in %d s; next in %d s",
+                         pending_n, MODRB_RESPAWN_MAX,
+                         MODRB_RESPAWN_WINDOW_SEC,
+                         (int)apr_time_sec(modrb_next_start(starts) - now));
+            deferred_logged = now;
+        }
+
+        if (live == 0 && !apr_atomic_read32(&vm->no_workers)) {
+            apr_atomic_set32(&vm->no_workers, 1);
+            ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
+                         "mod_rb: no live Ruby workers; requests get 503 "
+                         "until one is replaced");
+            modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+        }
+
+        if (live > 0 && apr_atomic_read32(&vm->no_workers)) {
+            apr_atomic_set32(&vm->no_workers, 0);
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                         "mod_rb: Ruby workers available again");
+        }
+    }
 }
 
 static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
@@ -279,9 +612,7 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             apr_thread_cond_broadcast(vm->cond);
             apr_thread_mutex_unlock(vm->mutex);
 
-            for (i = 0; i < n; i++) {
-                rb_funcall(rb_ary_entry(list, i), rb_intern("join"), 0);
-            }
+            modrb_supervise(vm, list);
 
             RB_GC_GUARD(list);
         }
@@ -337,6 +668,9 @@ static apr_status_t modrb_vm_stop(void *data) {
     apr_status_t rv;
 
     apr_atomic_set32(&vm->stopping, 1);
+    /* A supervisor sleeping until the replacement window frees must not
+     * hold shutdown up: wake it so it sees stopping. */
+    modrb_sup_unblock(vm);
     modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
     apr_queue_term(vm->queue);
 
@@ -357,6 +691,11 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
 
     apr_thread_mutex_create(&vm->mutex, APR_THREAD_MUTEX_DEFAULT, p);
     apr_thread_cond_create(&vm->cond, p);
+    apr_thread_mutex_create(&vm->sup_mutex, APR_THREAD_MUTEX_DEFAULT, p);
+    apr_thread_cond_create(&vm->sup_cond, p);
+    /* Each live worker exits at most once before the supervisor collects
+     * it, so RubyThreads entries are enough. */
+    vm->exited = apr_pcalloc(p, sizeof(*vm->exited) * vm->threads);
     if (ap_mpm_query(AP_MPMQ_MAX_THREADS, &depth) != APR_SUCCESS || depth < 1) {
         depth = MODRB_QUEUE_FALLBACK;
     }
@@ -384,16 +723,17 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
  * APR_EAGAIN means full.
  */
 apr_status_t modrb_vm_submit(modrb_req_t *req) {
-    if (modrb_vm == NULL || !modrb_vm->app_loaded ||
-        apr_atomic_read32(&modrb_vm->stopping)) {
+    if (modrb_vm == NULL || !modrb_vm->app_loaded || modrb_vm_unavailable()) {
         return APR_EINVAL;
     }
 
     return apr_queue_trypush(modrb_vm->queue, req);
 }
 
-int modrb_vm_stopping(void) {
-    return modrb_vm != NULL && apr_atomic_read32(&modrb_vm->stopping) != 0;
+/* Stopping, or no worker alive right now: queued requests can't be served. */
+int modrb_vm_unavailable(void) {
+    return modrb_vm != NULL && (apr_atomic_read32(&modrb_vm->stopping) != 0 ||
+                                apr_atomic_read32(&modrb_vm->no_workers) != 0);
 }
 
 modrb_req_t *modrb_req_create(request_rec *r) {

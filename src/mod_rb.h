@@ -45,6 +45,12 @@ extern module AP_MODULE_DECLARE_DATA rb_module;
 #define MODRB_TIMEOUT_DEFAULT 30
 #define MODRB_WAIT_TICK apr_time_from_sec(1)
 
+/* Dead workers are replaced at most this often; past it, replacement waits. */
+#define MODRB_RESPAWN_MAX 10
+#define MODRB_RESPAWN_WINDOW_SEC 60
+
+struct modrb_worker;
+
 typedef struct {
     const char *app_path;
     int threads;
@@ -70,6 +76,17 @@ typedef struct {
     VALUE app;
     int app_loaded;
     volatile apr_uint32_t stopping;
+    /* Set while no worker is alive (replacement deferred); clears when one
+     * starts again. Requests are refused at once while it is set. */
+    volatile apr_uint32_t no_workers;
+    /* Worker exits reach the supervisor (the VM thread) through these.
+     * sup_mutex guards exited, n_exited and sup_kick, and is never held
+     * together with a request's mutex or across Ruby. */
+    apr_thread_mutex_t *sup_mutex;
+    apr_thread_cond_t *sup_cond;
+    struct modrb_worker **exited;
+    int n_exited;
+    int sup_kick;
 } modrb_vm_t;
 
 /*
@@ -110,7 +127,7 @@ typedef struct {
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
                     int threads);
 apr_status_t modrb_vm_submit(modrb_req_t *req);
-int modrb_vm_stopping(void);
+int modrb_vm_unavailable(void);
 modrb_req_t *modrb_req_create(request_rec *r);
 void modrb_req_release(modrb_req_t *req);
 void modrb_log_exception(server_rec *s, const char *what);

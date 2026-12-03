@@ -1187,5 +1187,9 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
 
     modrb_vm_set(vm);
 
-    apr_pool_cleanup_register(p, vm, modrb_vm_stop, apr_pool_cleanup_null);
+    /* Stop and join the VM thread before APR destroys pchild's subpools,
+     * one of which is that thread's own pool: as an ordinary cleanup it ran
+     * after them, so apr_thread_exit destroyed the pool a second time
+     * (finding 23). */
+    apr_pool_pre_cleanup_register(p, vm, modrb_vm_stop);
 }

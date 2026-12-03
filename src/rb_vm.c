@@ -122,6 +122,32 @@ static VALUE modrb_load_app(VALUE arg) {
                       rb_str_new_cstr(path), INT2FIX(1));
 }
 
+/*
+ * The libraries the request path needs: StringIO for rack.input, Timeout for
+ * RubyTimeout (rb_rack.c). Required only after the app has loaded, so they
+ * resolve inside the app's bundle (finding 21): a Ruby-file app runs
+ * bundler/setup inside its own load, and requiring them earlier activated
+ * the newest installed versions, which a Gemfile.lock pinning others then
+ * refused ("You have already activated timeout 0.6.1 ..."). When the bundle
+ * does not list them they still load as default gems. If the app already
+ * required them, this does nothing.
+ */
+static VALUE modrb_require_libs(VALUE unused) {
+    static const char *const libs[] = {"stringio", "timeout"};
+    ID id_require = rb_intern("require");
+    size_t i;
+
+    /* Kernel#require, not rb_require: RubyGems replaces Kernel#require and
+     * activates the installed gem, while rb_require loads straight from the
+     * load path, so an app without a bundle would get the default gem
+     * (timeout 0.6.0) instead of the newest installed one (0.6.1). */
+    for (i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
+        rb_funcall(rb_cObject, id_require, 1, rb_str_new_cstr(libs[i]));
+    }
+
+    return Qnil;
+}
+
 /* What a worker's queue wait ended with (modrb_worker_t.pop_rc). */
 enum {
     MODRB_POP_INTERRUPTED, /* APR_EINTR, or the wait never ran: wait again */
@@ -881,9 +907,9 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         {
             int state = 0;
 
-            rb_eval_string_protect("require 'stringio'\n"
-                                   "require 'timeout'\n"
-                                   "Signal.trap('INT', 'DEFAULT')\n"
+            /* stringio and timeout are required after the app loads
+             * (modrb_require_libs), not here: see there. */
+            rb_eval_string_protect("Signal.trap('INT', 'DEFAULT')\n"
                                    "Signal.trap('TERM', 'DEFAULT')\n",
                                    &state);
 
@@ -919,11 +945,19 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                              "responding to #call",
                              vm->app_path);
             } else {
-                modrb_app = app;
-                rb_gc_register_address(&modrb_app);
-                vm->app_loaded = 1;
-                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                             "mod_rb: loaded app from %s", vm->app_path);
+                /* After the app, so they resolve inside its bundle. */
+                rb_protect(modrb_require_libs, Qnil, &state);
+
+                if (state) {
+                    modrb_log_exception(vm->s,
+                                        "loading app (stringio/timeout)");
+                } else {
+                    modrb_app = app;
+                    rb_gc_register_address(&modrb_app);
+                    vm->app_loaded = 1;
+                    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                                 "mod_rb: loaded app from %s", vm->app_path);
+                }
             }
         }
 

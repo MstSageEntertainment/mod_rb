@@ -918,6 +918,9 @@ static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
                 apr_atomic_set32(&vm->no_workers, 0);
                 ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
                              "mod_rb: Ruby workers available again");
+                /* The refusals counted since the last such line. */
+                modrb_refusals_flush(vm->s, MODRB_REFUSE_NO_WORKERS,
+                                     "while no Ruby worker was alive");
             }
         }
 
@@ -1126,6 +1129,9 @@ static apr_status_t modrb_vm_stop(void *data) {
     apr_queue_term(vm->queue);
 
     apr_thread_join(&rv, vm->thread);
+
+    /* No refusal count is lost: log what is still pending (finding 16). */
+    modrb_refusals_flush_all(vm->s);
 
     return APR_SUCCESS;
 }

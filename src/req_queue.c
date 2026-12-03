@@ -49,20 +49,131 @@ void modrb_vm_drain(modrb_vm_t *vm, int status) {
 /*
  * Never blocks: once handlers can abandon queued requests, the queue can
  * hold more entries than there are Apache threads, so it can fill.
- * APR_EAGAIN means full.
+ * APR_EAGAIN means full. APR_EINVAL means refused, and *why says which
+ * check refused it, decided here rather than asked again by the caller
+ * (a worker could start, or the VM begin stopping, in between). A queue
+ * already terminated (APR_EOF) is the VM stopping.
  */
-apr_status_t modrb_vm_submit(modrb_req_t *req) {
-    if (modrb_vm == NULL || !modrb_vm->app_loaded || modrb_vm_unavailable()) {
+apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why) {
+    apr_status_t rv;
+
+    *why = MODRB_REFUSE_NONE;
+
+    if (modrb_vm == NULL || !modrb_vm->app_loaded) {
+        *why = MODRB_REFUSE_NO_APP;
         return APR_EINVAL;
     }
 
-    return apr_queue_trypush(modrb_vm->queue, req);
+    *why = modrb_vm_unavailable();
+    if (*why != MODRB_REFUSE_NONE) {
+        return APR_EINVAL;
+    }
+
+    rv = apr_queue_trypush(modrb_vm->queue, req);
+    if (rv == APR_EOF) {
+        *why = MODRB_REFUSE_STOPPING;
+        return APR_EINVAL;
+    }
+
+    return rv;
 }
 
-/* Stopping, or no worker alive right now: queued requests can't be served. */
-int modrb_vm_unavailable(void) {
-    return modrb_vm != NULL && (apr_atomic_read32(&modrb_vm->stopping) != 0 ||
-                                apr_atomic_read32(&modrb_vm->no_workers) != 0);
+/* Stopping, or no worker alive right now: queued requests can't be served.
+ * MODRB_REFUSE_NONE if they can. */
+modrb_refusal_t modrb_vm_unavailable(void) {
+    if (modrb_vm == NULL) {
+        return MODRB_REFUSE_NONE;
+    }
+
+    if (apr_atomic_read32(&modrb_vm->stopping) != 0) {
+        return MODRB_REFUSE_STOPPING;
+    }
+
+    if (apr_atomic_read32(&modrb_vm->no_workers) != 0) {
+        return MODRB_REFUSE_NO_WORKERS;
+    }
+
+    return MODRB_REFUSE_NONE;
+}
+
+/*
+ * Refusal logging (finding 16): at most one error line per reason per
+ * MODRB_RESPAWN_WINDOW_SEC, carrying how many requests were refused since
+ * the last one; the deferral's crit line is limited the same way. Handler
+ * threads race here, so the count and the time of the last line are only
+ * ever touched through APR atomics, and a compare-and-swap on the time
+ * picks one thread per window to write the line. A refusal that lands
+ * after the winner took the count is counted towards the next line or a
+ * flush, so none is lost while the child lives; modrb_refusals_flush_all
+ * runs when the child stops. Every refused request still gets its 503 and
+ * its access-log line.
+ */
+static const char *const modrb_refusal_text[MODRB_REFUSE_COUNT] = {
+    "", "no Ruby app loaded", "no live Ruby worker (replacement deferred)",
+    "the Ruby VM is stopping"};
+static volatile apr_uint32_t modrb_refused[MODRB_REFUSE_COUNT];
+static volatile apr_uint64_t modrb_refused_logged[MODRB_REFUSE_COUNT];
+
+void modrb_refusal_note(server_rec *s, modrb_refusal_t why) {
+    apr_uint64_t window =
+        (apr_uint64_t)apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC);
+    apr_uint64_t now;
+    apr_uint64_t last;
+    apr_uint32_t n;
+
+    if (why <= MODRB_REFUSE_NONE || why >= MODRB_REFUSE_COUNT) {
+        return;
+    }
+
+    apr_atomic_inc32(&modrb_refused[why]);
+
+    now = (apr_uint64_t)apr_time_now();
+    last = apr_atomic_read64(&modrb_refused_logged[why]);
+    if (last != 0 && now - last < window) {
+        return;
+    }
+
+    if (apr_atomic_cas64(&modrb_refused_logged[why], now, last) != last) {
+        return; /* another thread took this window */
+    }
+
+    n = apr_atomic_xchg32(&modrb_refused[why], 0);
+    if (n > 0) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
+                     "mod_rb: refused %u request(s) with 503: %s (at most "
+                     "one such line per %d s; the rest are counted)",
+                     n, modrb_refusal_text[why], MODRB_RESPAWN_WINDOW_SEC);
+    }
+}
+
+/* Log the count still pending for one reason, and let the next refusal
+ * log at once. */
+void modrb_refusals_flush(server_rec *s, modrb_refusal_t why,
+                          const char *when) {
+    apr_uint32_t n;
+
+    if (why <= MODRB_REFUSE_NONE || why >= MODRB_REFUSE_COUNT) {
+        return;
+    }
+
+    n = apr_atomic_xchg32(&modrb_refused[why], 0);
+    apr_atomic_set64(&modrb_refused_logged[why], 0);
+
+    if (n > 0) {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb: refused %u more request(s) with 503 (%s) %s", n,
+                     modrb_refusal_text[why], when);
+    }
+}
+
+/* When the child stops: every reason's pending count. */
+void modrb_refusals_flush_all(server_rec *s) {
+    int why;
+
+    for (why = MODRB_REFUSE_NONE + 1; why < MODRB_REFUSE_COUNT; why++) {
+        modrb_refusals_flush(s, (modrb_refusal_t)why,
+                             "before the child stopped");
+    }
 }
 
 modrb_req_t *modrb_req_create(request_rec *r) {

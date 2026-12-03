@@ -555,6 +555,7 @@ static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {
 static int modrb_handler(request_rec *r) {
     modrb_req_t *req;
     apr_status_t rv;
+    modrb_refusal_t why = MODRB_REFUSE_NONE;
     apr_time_t deadline = 0;
     int secs;
     int done;
@@ -585,13 +586,17 @@ static int modrb_handler(request_rec *r) {
         }
     }
 
-    rv = modrb_vm_submit(req);
+    rv = modrb_vm_submit(req, &why);
     if (rv != APR_SUCCESS) {
-        ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
-                      rv == APR_EAGAIN
-                          ? "mod_rb: request queue full"
-                          : "mod_rb: no Ruby app loaded, no live Ruby "
-                            "worker, or shutting down");
+        if (why != MODRB_REFUSE_NONE) {
+            /* No app, no worker, or stopping: one line per window. */
+            modrb_refusal_note(r->server, why);
+        } else {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
+                          rv == APR_EAGAIN ? "mod_rb: request queue full"
+                                           : "mod_rb: could not queue the "
+                                             "request");
+        }
         modrb_req_release(req); /* the queue never took it */
         modrb_req_release(req);
         return HTTP_SERVICE_UNAVAILABLE;
@@ -617,7 +622,9 @@ static int modrb_handler(request_rec *r) {
         if (!req->claimed) {
             apr_time_t now = apr_time_now();
 
-            if (modrb_vm_unavailable() ||
+            /* What this check saw is what the request is refused for. */
+            why = modrb_vm_unavailable();
+            if (why != MODRB_REFUSE_NONE ||
                 (deadline != 0 && now >= deadline)) {
                 req->abandoned = 1;
                 break;
@@ -643,9 +650,13 @@ static int modrb_handler(request_rec *r) {
     modrb_req_release(req);
 
     if (!done) {
-        ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r,
-                      "mod_rb: no Ruby worker took the request within its "
-                      "budget, no live Ruby worker, or shutting down");
+        if (why != MODRB_REFUSE_NONE) {
+            modrb_refusal_note(r->server, why);
+        } else {
+            ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r,
+                          "mod_rb: no Ruby worker took the request within "
+                          "its budget");
+        }
         return HTTP_SERVICE_UNAVAILABLE;
     }
 

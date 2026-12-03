@@ -135,10 +135,26 @@ typedef struct {
     apr_time_t queued;
 } modrb_req_t;
 
+/*
+ * Why a request was answered 503 without reaching the app. Refusals are
+ * logged at most once per MODRB_RESPAWN_WINDOW_SEC per reason, with a count
+ * (finding 16); the rest are counted and flushed later.
+ */
+typedef enum {
+    MODRB_REFUSE_NONE = 0,
+    MODRB_REFUSE_NO_APP,     /* no app loaded */
+    MODRB_REFUSE_NO_WORKERS, /* no live worker (replacement deferred) */
+    MODRB_REFUSE_STOPPING,   /* the VM is stopping */
+    MODRB_REFUSE_COUNT
+} modrb_refusal_t;
+
 /* req_queue.c: request records and the queue (Apache side) */
 void modrb_vm_set(modrb_vm_t *vm);
-apr_status_t modrb_vm_submit(modrb_req_t *req);
-int modrb_vm_unavailable(void);
+apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why);
+modrb_refusal_t modrb_vm_unavailable(void);
+void modrb_refusal_note(server_rec *s, modrb_refusal_t why);
+void modrb_refusals_flush(server_rec *s, modrb_refusal_t why, const char *when);
+void modrb_refusals_flush_all(server_rec *s);
 void modrb_vm_drain(modrb_vm_t *vm, int status);
 modrb_req_t *modrb_req_create(request_rec *r);
 void modrb_req_release(modrb_req_t *req);

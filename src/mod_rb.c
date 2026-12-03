@@ -2,21 +2,16 @@
 
 #include "mod_rb.h"
 
+/*
+ * The mount is set by RubyHandler On (modrb_set_handler), not here: every
+ * section that uses any mod_rb directive gets a config, and taking its path
+ * as the mount let a nested <Location> with only RubyTimeout move
+ * SCRIPT_NAME.
+ */
 static void *modrb_create_dir_cfg(apr_pool_t *p, char *dir) {
     modrb_dir_cfg_t *cfg = apr_pcalloc(p, sizeof(*cfg));
     cfg->enabled = -1;
     cfg->timeout = -1;
-
-    if (dir != NULL && dir[0] == '/' && dir[1] != '\0') {
-        char *mount = apr_pstrdup(p, dir);
-        apr_size_t n = strlen(mount);
-
-        while (n > 1 && mount[n - 1] == '/') {
-            mount[--n] = '\0';
-        }
-
-        cfg->mount = mount;
-    }
 
     return cfg;
 }
@@ -56,10 +51,69 @@ static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+/*
+ * The Rack mount for a RubyHandler On: the path of the nearest enclosing
+ * <Location>, walking up through containers that aren't path sections
+ * (<If>, <Limit>, <IfModule>...). The path is read from the <Location>
+ * node's own arguments, as urlsection reads them, because inside <If>
+ * cmd->path is the dummy "*If". A regex <Location ~>, <LocationMatch>, a
+ * filesystem section, <Proxy> or <VirtualHost> found first gives no mount.
+ */
+static const char *modrb_location_mount(cmd_parms *cmd) {
+    static const char *const stops[] = {
+        "<LocationMatch", "<Directory", "<DirectoryMatch",
+        "<Files",         "<FilesMatch", "<Proxy",
+        "<ProxyMatch",    "<VirtualHost", NULL};
+    const ap_directive_t *d;
+
+    for (d = cmd->directive->parent; d != NULL; d = d->parent) {
+        const char *const *stop;
+
+        if (strcasecmp(d->directive, "<Location") == 0) {
+            const char *endp = ap_strrchr_c(d->args, '>');
+            const char *args;
+            char *path;
+            apr_size_t n;
+
+            if (endp == NULL) {
+                return NULL;
+            }
+
+            args = apr_pstrmemdup(cmd->temp_pool, d->args, endp - d->args);
+            path = ap_getword_conf(cmd->pool, &args);
+
+            /* "~" (a regex Location) or anything that isn't a URL path */
+            if (path[0] != '/') {
+                return NULL;
+            }
+
+            n = strlen(path);
+
+            while (n > 1 && path[n - 1] == '/') {
+                path[--n] = '\0';
+            }
+
+            return n > 1 ? path : NULL;
+        }
+
+        for (stop = stops; *stop != NULL; stop++) {
+            if (strcasecmp(d->directive, *stop) == 0) {
+                return NULL;
+            }
+        }
+    }
+
+    return NULL;
+}
+
 static const char *modrb_set_handler(cmd_parms *cmd, void *dcfg, int flag) {
     modrb_dir_cfg_t *cfg = dcfg;
 
     cfg->enabled = flag ? 1 : 0;
+
+    if (flag) {
+        cfg->mount = modrb_location_mount(cmd);
+    }
 
     return NULL;
 }

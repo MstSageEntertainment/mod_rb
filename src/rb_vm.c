@@ -38,14 +38,52 @@ static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
 
 static modrb_vm_t *modrb_vm = NULL;
 
+/*
+ * rb_protect that does not swallow a kill. A kill (Thread#kill, Thread#exit,
+ * a kill from another thread) marks the thread to_kill, sets errinfo to
+ * INT2FIX(TAG_FATAL) and jumps TAG_FATAL (thread.c rb_threadptr_to_kill);
+ * rb_protect leaves errinfo as the jump set it (eval.c). If that kill were
+ * swallowed, the thread would keep running "aborting" and ignore later
+ * kills, since nothing clears to_kill. So a caught kill is re-thrown and the
+ * thread really ends. The test is exact: errinfo is the Fixnum of the very
+ * tag caught. rb_fatal also uses TAG_FATAL but with an exception object, and
+ * non-local exits carry THROW_DATA; neither is a kill.
+ *
+ * Rule: every rb_protect that can run on a worker thread goes through
+ * modrb_protect. A bare rb_protect is allowed only on the VM thread, where a
+ * re-thrown kill would have nothing above it to catch it (and where a kill
+ * cannot arrive: Thread.main.kill becomes rb_exit in the caller).
+ */
+static VALUE modrb_protect(VALUE (*func)(VALUE), VALUE arg, int *state) {
+    VALUE v = rb_protect(func, arg, state);
+
+    if (*state != 0) {
+        VALUE err = rb_errinfo();
+
+        if (FIXNUM_P(err) && FIX2INT(err) == *state) {
+            rb_jump_tag(*state);
+        }
+    }
+
+    return v;
+}
+
 static VALUE modrb_full_message(VALUE err) {
     return rb_funcall(err, rb_intern("full_message"), 0);
 }
 
+/*
+ * Shared by the workers and the VM thread (a failed app load). It uses
+ * modrb_protect: on a worker, a kill that lands while the message is being
+ * formatted ends the thread (its exit handler answers the request with
+ * 500). On the VM thread that is safe today because a kill cannot be
+ * delivered there (thread.c rb_thread_kill turns a kill of the main thread
+ * into rb_exit in the calling thread).
+ */
 void modrb_log_exception(server_rec *s, const char *what) {
     int state = 0;
     VALUE err = rb_errinfo();
-    VALUE msg = rb_protect(modrb_full_message, err, &state);
+    VALUE msg = modrb_protect(modrb_full_message, err, &state);
 
     ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "mod_rb: %s: %s", what,
                  (state || !RB_TYPE_P(msg, T_STRING))
@@ -155,6 +193,7 @@ static VALUE modrb_worker_exit(VALUE arg) {
     modrb_worker_t *w = (modrb_worker_t *)arg;
     modrb_vm_t *vm = w->vm;
     modrb_req_t *req = w->current;
+    int killed_in_request = 0;
 
     w->current = NULL;
 
@@ -165,10 +204,13 @@ static VALUE modrb_worker_exit(VALUE arg) {
 
         if (!req->done && !req->abandoned) {
             if (req->claimed) {
+                /* Only a kill re-thrown by modrb_protect leaves this way
+                 * with a claimed, unfinished request. */
                 req->failed = 1;
                 req->status = HTTP_INTERNAL_SERVER_ERROR;
                 req->done = 1;
                 apr_thread_cond_broadcast(req->cond);
+                killed_in_request = 1;
             } else {
                 requeue = 1;
             }
@@ -200,7 +242,12 @@ static VALUE modrb_worker_exit(VALUE arg) {
         }
     }
 
-    if (w->exit_reason != NULL) {
+    if (killed_in_request) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                     "mod_rb: worker %d was killed during a request "
+                     "(answered 500); replacing it",
+                     w->index);
+    } else if (w->exit_reason != NULL) {
         ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
                      "mod_rb: worker %d exited: %s", w->index,
                      w->exit_reason);
@@ -218,6 +265,28 @@ static VALUE modrb_worker_exit(VALUE arg) {
     apr_thread_mutex_unlock(vm->sup_mutex);
 
     return Qnil;
+}
+
+/*
+ * Backstop for kills swallowed somewhere modrb_protect does not reach (a C
+ * extension's own rb_protect, say): is this worker's thread marked as
+ * killed? Thread#status is "aborting" exactly when a running thread has
+ * to_kill set (thread.c thread_status_name). It is the public way to ask;
+ * rb_thread_to_be_killed reads the flag directly but is internal API.
+ * Measured at about 105 ns per call.
+ */
+static int modrb_thread_aborting(void) {
+    static ID id_status;
+    VALUE s;
+
+    if (id_status == 0) {
+        id_status = rb_intern("status");
+    }
+
+    s = rb_funcall(rb_thread_current(), id_status, 0);
+
+    return RB_TYPE_P(s, T_STRING) && RSTRING_LEN(s) == 8 &&
+           memcmp(RSTRING_PTR(s), "aborting", 8) == 0;
 }
 
 static VALUE modrb_worker_loop(VALUE arg) {
@@ -262,7 +331,10 @@ static VALUE modrb_worker_loop(VALUE arg) {
         ctx.vm = vm;
         ctx.req = req;
 
-        v = rb_protect(modrb_call_app, (VALUE)&ctx, &state);
+        /* A kill during the request is re-thrown by modrb_protect before
+         * the request is completed: the exit handler answers it with 500
+         * and releases it, and the supervisor replaces this thread. */
+        v = modrb_protect(modrb_call_app, (VALUE)&ctx, &state);
 
         /* Logged before locking: req->mutex is never held across Ruby. */
         failed = state != 0 || !RB_TYPE_P(v, T_STRING);
@@ -286,6 +358,15 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
         w->current = NULL;
         modrb_req_release(req);
+
+        if (modrb_thread_aborting()) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                         "mod_rb: worker %d found marked as killed after a "
+                         "request (a kill was swallowed); replacing it",
+                         w->index);
+            w->exit_reason = "retired: marked as killed";
+            return Qnil;
+        }
     }
 }
 

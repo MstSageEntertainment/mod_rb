@@ -158,6 +158,137 @@ static const char *modrb_set_threads(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+/*
+ * RubyEnv and RubyPassEnv: environment variables set in the child before
+ * the Ruby VM starts (modrb_env_apply). Server config only: ENV belongs to
+ * the whole process, so a per-vhost value could not be honoured.
+ *
+ * Values may be secrets. They are never logged and never put into an error
+ * message; names and file:line are.
+ */
+static int modrb_env_name_eq(const char *a, const char *b) {
+#ifdef _WIN32
+    return strcasecmp(a, b) == 0; /* Path and PATH are one variable */
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
+static const char *modrb_env_add(cmd_parms *cmd, const char *name,
+                                 const char *value) {
+    modrb_srv_cfg_t *cfg =
+        ap_get_module_config(cmd->server->module_config, &rb_module);
+    const char *what = cmd->cmd->name;
+    modrb_env_t *e;
+    int i;
+
+    if (*name == '\0' || ap_strchr_c(name, '=') != NULL) {
+        return apr_psprintf(cmd->pool,
+                            "%s: the name must be non-empty and contain no '='",
+                            what);
+    }
+
+    if (*value == '\0') {
+        return apr_psprintf(cmd->pool,
+                            "%s %s: empty value (an environment variable "
+                            "cannot be empty on Windows)",
+                            what, name);
+    }
+
+    if (cfg->env == NULL) {
+        cfg->env = apr_array_make(cmd->pool, 8, sizeof(modrb_env_t));
+    }
+
+    for (i = 0; i < cfg->env->nelts; i++) {
+        const modrb_env_t *prev = &APR_ARRAY_IDX(cfg->env, i, modrb_env_t);
+
+        if (modrb_env_name_eq(prev->name, name)) {
+            return apr_psprintf(cmd->pool,
+                                "%s %s: already set by %s %s at %s:%d", what,
+                                name, prev->directive, prev->name, prev->file,
+                                prev->line);
+        }
+    }
+
+    e = apr_array_push(cfg->env);
+    e->name = apr_pstrdup(cmd->pool, name);
+    e->value = apr_pstrdup(cmd->pool, value);
+    e->directive = what;
+    e->file = cmd->directive != NULL ? cmd->directive->filename : "?";
+    e->line = cmd->directive != NULL ? cmd->directive->line_num : 0;
+
+    return NULL;
+}
+
+/*
+ * RubyEnv NAME VALUE. httpd expands ${...} over the whole config line
+ * before splitting it into arguments (config.c, ap_resolve_env), and leaves
+ * an undefined ${X} in place (after logging AH00111 with its name). So a
+ * value still holding "${...}" was not resolved; it is refused rather than
+ * passed on literally. The message says nothing about the value.
+ */
+static const char *modrb_set_env(cmd_parms *cmd, void *dummy,
+                                 const char *name, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *open;
+
+    if (err != NULL) {
+        return err;
+    }
+
+    open = strstr(value, "${");
+    if (open != NULL && ap_strchr_c(open + 2, '}') != NULL) {
+        return apr_psprintf(cmd->pool,
+                            "RubyEnv %s: the value still contains ${...} "
+                            "after expansion (an undefined Define or "
+                            "environment variable? httpd names it in AH00111)",
+                            name);
+    }
+
+    return modrb_env_add(cmd, name, value);
+}
+
+/*
+ * RubyPassEnv NAME [SOURCE]: NAME gets the value of ${SOURCE} (SOURCE
+ * defaults to NAME), looked up by httpd itself: a Define (including those
+ * mod_dotenv makes), else httpd's own environment. The value never passes
+ * through the config line, so spaces, quotes and backslashes survive and no
+ * config dump shows it.
+ */
+static const char *modrb_pass_env(cmd_parms *cmd, void *dummy,
+                                  const char *name, const char *source) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *ref;
+    const char *value;
+
+    if (err != NULL) {
+        return err;
+    }
+
+    if (source == NULL) {
+        source = name;
+    }
+
+    if (*source == '\0' || strpbrk(source, ":{}$") != NULL) {
+        return apr_psprintf(cmd->pool,
+                            "RubyPassEnv %s: the source name must be "
+                            "non-empty and contain no ':', '{', '}' or '$'",
+                            name);
+    }
+
+    ref = apr_pstrcat(cmd->temp_pool, "${", source, "}", NULL);
+    value = ap_resolve_env(cmd->temp_pool, ref);
+
+    if (value == NULL || strcmp(value, ref) == 0) {
+        return apr_psprintf(cmd->pool,
+                            "RubyPassEnv %s: %s is not defined (no Define "
+                            "and no variable in httpd's environment)",
+                            name, source);
+    }
+
+    return modrb_env_add(cmd, name, value);
+}
+
 static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
@@ -167,12 +298,104 @@ static const command_rec modrb_cmds[] = {
                   "Path to a Ruby file that evaluates to a Rack application"),
     AP_INIT_TAKE1("RubyThreads", modrb_set_threads, NULL, RSRC_CONF,
                   "Number of Ruby worker threads per child, 1 to 256"),
+    AP_INIT_TAKE2("RubyEnv", modrb_set_env, NULL, RSRC_CONF,
+                  "Environment variable NAME VALUE for the Ruby VM's process"),
+    AP_INIT_TAKE12("RubyPassEnv", modrb_pass_env, NULL, RSRC_CONF,
+                   "Environment variable NAME for the Ruby VM's process, from "
+                   "the Define or httpd environment variable SOURCE "
+                   "(default NAME)"),
     {NULL}};
+
+/*
+ * Set one variable in this process's environment. On Windows through the
+ * CRT's _wputenv_s, as Ruby's own ENV[]= does (hash.c ruby_setenv): it
+ * updates both the CRT's copy and the Win32 block, which Ruby reads
+ * (win32.c w32_getenv) and child processes inherit. httpd, Ruby and the
+ * other modules share one CRT, so the variable is visible process-wide.
+ */
+static int modrb_env_set(apr_pool_t *p, const char *name, const char *value) {
+#ifdef _WIN32
+    int nlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+                                   NULL, 0);
+    int vlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1,
+                                   NULL, 0);
+    wchar_t *wname;
+    wchar_t *wvalue;
+    int rc;
+
+    if (nlen == 0 || vlen == 0) {
+        return EILSEQ; /* not valid UTF-8 */
+    }
+
+    wname = apr_palloc(p, nlen * sizeof(wchar_t));
+    wvalue = apr_palloc(p, vlen * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, nlen);
+    MultiByteToWideChar(CP_UTF8, 0, value, -1, wvalue, vlen);
+
+    rc = _wputenv_s(wname, wvalue);
+    SecureZeroMemory(wvalue, vlen * sizeof(wchar_t));
+
+    return rc;
+#else
+    return setenv(name, value, 1) == 0 ? 0 : errno;
+#endif
+}
+
+/*
+ * Apply RubyEnv/RubyPassEnv in the child, before the Ruby VM starts: before
+ * ruby_sysinit (Ruby's init_env only fills HOME, USER, TMPDIR when missing),
+ * ruby_options (RUBYOPT, RUBYLIB) and the app load (BUNDLE_GEMFILE,
+ * RAILS_ENV). The parent process never runs child_init. Logs names only.
+ * Returns 0 if any variable could not be set.
+ */
+static int modrb_env_apply(apr_pool_t *p, server_rec *s,
+                           const modrb_srv_cfg_t *cfg) {
+    const char *names = NULL;
+    int ok = 1;
+    int i;
+
+    if (cfg->env == NULL || cfg->env->nelts == 0) {
+        return 1;
+    }
+
+    for (i = 0; i < cfg->env->nelts; i++) {
+        const modrb_env_t *e = &APR_ARRAY_IDX(cfg->env, i, modrb_env_t);
+        int rc = modrb_env_set(p, e->name, e->value);
+
+        if (rc != 0) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
+                         "mod_rb: %s %s (%s:%d) could not be set (error %d%s)",
+                         e->directive, e->name, e->file, e->line, rc,
+                         rc == EILSEQ ? ", not valid UTF-8" : "");
+            ok = 0;
+            continue;
+        }
+
+        names = names == NULL ? e->name
+                              : apr_pstrcat(p, names, ", ", e->name, NULL);
+    }
+
+    if (names != NULL) {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb: environment set: %s", names);
+    }
+
+    return ok;
+}
 
 static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
+    const char *app_path = cfg->app_path;
 
-    modrb_vm_start(p, s, cfg->app_path, cfg->threads);
+    if (!modrb_env_apply(p, s, cfg) && app_path != NULL) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
+                     "mod_rb: not loading %s: its environment could not be "
+                     "set (see above); requests will get 503",
+                     app_path);
+        app_path = NULL;
+    }
+
+    modrb_vm_start(p, s, app_path, cfg->threads);
 }
 
 static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {

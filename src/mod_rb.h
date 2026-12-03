@@ -51,9 +51,22 @@ extern module AP_MODULE_DECLARE_DATA rb_module;
 
 struct modrb_worker;
 
+/*
+ * One RubyEnv or RubyPassEnv entry. value may be a secret: it is never
+ * logged or put into an error message; name, directive and file:line may be.
+ */
+typedef struct {
+    const char *name;
+    const char *value;
+    const char *directive;
+    const char *file;
+    int line;
+} modrb_env_t;
+
 typedef struct {
     const char *app_path;
     int threads;
+    apr_array_header_t *env; /* of modrb_env_t, in config order */
 } modrb_srv_cfg_t;
 
 typedef struct {

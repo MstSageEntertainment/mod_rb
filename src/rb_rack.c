@@ -109,10 +109,58 @@ static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
     return ST_CONTINUE;
 }
 
+/*
+ * The raw, still percent-encoded request path after its first nsegs
+ * '/'-separated segments, or NULL if there is no origin-form path to align
+ * (OPTIONS *, or fewer segments than the mount has).
+ *
+ * r->uri can't be used: it is the same pointer as r->parsed_uri.path, which
+ * ap_process_request_internal normalizes and unescapes in place. Only
+ * r->unparsed_uri keeps the request target as the client sent it.
+ */
+static const char *modrb_raw_rest(request_rec *r, int nsegs) {
+    apr_uri_t u;
+    const char *p;
+    int i;
+
+    if (r->unparsed_uri == NULL ||
+        apr_uri_parse(r->pool, r->unparsed_uri, &u) != APR_SUCCESS ||
+        u.path == NULL || u.path[0] != '/') {
+        return NULL;
+    }
+
+    p = u.path;
+
+    for (i = 0; i < nsegs; i++) {
+        const char *next;
+
+        if (*p != '/') {
+            return NULL;
+        }
+
+        next = strchr(p + 1, '/');
+        p = next != NULL ? next : p + strlen(p);
+    }
+
+    return p;
+}
+
+/*
+ * SCRIPT_NAME is the mount, matched against the decoded r->uri exactly as
+ * <Location> matched it. PATH_INFO is the raw remainder the client sent, but
+ * only when decoding it gives back the decoded remainder; otherwise (dot
+ * segments, merged slashes, rewrites) it is the decoded remainder
+ * re-encoded. Either way SCRIPT_NAME + decode(PATH_INFO) == r->uri, and the
+ * app decodes PATH_INFO exactly once.
+ */
 static void modrb_env_path(VALUE env, request_rec *r) {
     modrb_dir_cfg_t *cfg;
     const char *mount = NULL;
-    apr_size_t n;
+    const char *script_name = "";
+    const char *decoded_rest = r->uri;
+    const char *raw_rest;
+    const char *path_info = NULL;
+    int nsegs = 0;
 
     cfg = ap_get_module_config(r->per_dir_config, &rb_module);
 
@@ -120,22 +168,40 @@ static void modrb_env_path(VALUE env, request_rec *r) {
         mount = cfg->mount;
     }
 
-    if (mount == NULL) {
-        modrb_env_set(env, "SCRIPT_NAME", "");
-        modrb_env_set(env, "PATH_INFO", r->uri);
-        return;
+    if (mount != NULL && strncmp(r->uri, mount, strlen(mount)) == 0) {
+        const char *s;
+
+        script_name = mount;
+        decoded_rest = r->uri + strlen(mount);
+
+        for (s = mount; *s != '\0'; s++) {
+            if (*s == '/') {
+                nsegs++;
+            }
+        }
     }
 
-    n = strlen(mount);
+    raw_rest = modrb_raw_rest(r, nsegs);
 
-    if (strncmp(r->uri, mount, n) != 0) {
-        modrb_env_set(env, "SCRIPT_NAME", "");
-        modrb_env_set(env, "PATH_INFO", r->uri);
-        return;
+    if (raw_rest != NULL) {
+        char *check = apr_pstrdup(r->pool, raw_rest);
+
+        if (ap_unescape_url_keep2f(check, 0) == OK &&
+            strcmp(check, decoded_rest) == 0) {
+            path_info = raw_rest;
+        }
     }
 
-    modrb_env_set(env, "SCRIPT_NAME", mount);
-    modrb_env_set(env, "PATH_INFO", r->uri + n);
+    if (path_info == NULL) {
+        path_info = ap_escape_uri(r->pool, decoded_rest);
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                      "mod_rb: PATH_INFO re-encoded from the decoded path "
+                      "(raw path does not align): %s",
+                      path_info);
+    }
+
+    modrb_env_set(env, "SCRIPT_NAME", script_name);
+    modrb_env_set(env, "PATH_INFO", path_info);
 }
 
 static VALUE modrb_errors_class;

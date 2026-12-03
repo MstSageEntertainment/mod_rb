@@ -227,7 +227,7 @@ static void modrb_errors_log(request_rec *r, VALUE str) {
     char *msg = apr_pstrmemdup(r->pool, RSTRING_PTR(s), RSTRING_LEN(s));
     apr_size_t n = strlen(msg);
 
-    while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == 'r')) {
+    while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) {
         msg[--n] = '\0';
     }
 

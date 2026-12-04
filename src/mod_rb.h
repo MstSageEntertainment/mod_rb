@@ -97,10 +97,11 @@ typedef struct {
 /*
  * Streaming (step 5a). The worker hands the body over in chunks; the handler
  * may send only once the response is committed: when the body has ended, or
- * MODRB_COMMIT_BYTES are queued. Until then a failure is still a clean 500
- * (all or nothing for ordinary pages). Once committed, the worker waits
- * (without the GVL) while MODRB_CHAN_LIMIT bytes are queued and the client
- * hasn't taken them.
+ * (for a finite body) with the first chunk after MODRB_COMMIT_BYTES are
+ * queued, or (for any other body) with its first chunk. Until then a failure is
+ * still a clean 500 (all or nothing for ordinary pages). Once committed, the
+ * worker waits (without the GVL) while MODRB_CHAN_LIMIT bytes are queued and
+ * the client hasn't taken them.
  */
 #define MODRB_COMMIT_BYTES (64 * 1024)
 #define MODRB_CHAN_LIMIT (256 * 1024)

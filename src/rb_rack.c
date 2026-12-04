@@ -663,9 +663,10 @@ static void modrb_raise_if_timed_out(modrb_call_ctx_t *ctx) {
 /*
  * each's block: one chunk of the body into the channel (step 5a). The bytes
  * are copied into a malloc'd chunk, so the app may reuse its String. Before
- * the commit the chunk is only queued, and the response starts once
- * MODRB_COMMIT_BYTES are queued, or with the first chunk of a body that
- * isn't finite (modrb_run_app). After it, the worker first waits for room
+ * the commit the chunk is only queued, and the response starts with the
+ * first chunk after MODRB_COMMIT_BYTES are queued (the one-chunk lookahead,
+ * so the window is 64 KB plus one chunk), or with the first chunk of a body
+ * that isn't finite (modrb_run_app). After it, the worker first waits for room
  * (without the GVL, the deadline stopped: a slow client is httpd's Timeout's
  * business), and each chunk moves the idle deadline on. If the client is
  * gone, the chunk raises IOError into the app, which ends its each; close
@@ -682,6 +683,14 @@ static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
 
     if (len == 0) {
         return Qnil;
+    }
+
+    /* The one-chunk lookahead: a finite body that already holds
+     * MODRB_COMMIT_BYTES commits at its next chunk, before queueing it, so a
+     * body that is one big chunk always ends before the commit and gets
+     * Content-Length. */
+    if (!ctx->committed && ctx->finite && ctx->sent >= MODRB_COMMIT_BYTES) {
+        modrb_commit(ctx, 0);
     }
 
     if (ctx->committed) {
@@ -713,7 +722,7 @@ static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
                              (apr_uint64_t)(apr_time_now() +
                                             apr_time_from_sec(ctx->idle_secs)));
         }
-    } else if (!ctx->finite || ctx->sent >= MODRB_COMMIT_BYTES) {
+    } else if (!ctx->finite) {
         modrb_commit(ctx, 0);
     }
 

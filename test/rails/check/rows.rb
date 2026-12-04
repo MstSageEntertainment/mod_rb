@@ -412,8 +412,15 @@ row "heavy: kill in the action", heavy: true, get: "/heavy/kill", read_timeout: 
     mod_rb: { status: 500 }, puma: { info: true }
 row "heavy: swallowed timeout", heavy: true, get: "/heavy/swallow?s=#{T + 2}",
     mod_rb: { status: 500, max_total: T + 1.5 }, puma: { status: 200 }
-row "heavy: send_data 100 MB", heavy: true, get: "/heavy/huge_data/100", status: 200,
+# One chunk of 100 MB: Content-Length on every run since the one-chunk
+# lookahead (r50); before it, chunked about 1 run in 7.
+row "heavy: send_data 100 MB", heavy: true, get: "/heavy/huge_data/100", status: 200, framing: :length,
     bytes: 100 << 20, sha256: fixture_sha(100 << 20)
+# A finite body that raises after a 100 KB first chunk: before the commit
+# with the lookahead, so a clean 500 (r49: a cut-off 200). Puma calls to_ary
+# before the headers, so it is a 500 there too (measured).
+row "heavy: finite body raises after a 100 KB first chunk", heavy: true, get: "/heavy/finite_raise/100",
+    status: 500
 row "heavy: send_file 100 MB", heavy: true, get: "/heavy/huge_file/100", status: 200, framing: :length,
     bytes: 100 << 20, sha256: fixture_sha(100 << 20)
 row "heavy: SSE, 4 events 1 s apart", heavy: true, get: "/heavy/sse_long?n=4&gap=1", split: /\n\n/,

@@ -720,6 +720,168 @@ static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
     return Qnil;
 }
 
+/* Step 5c: modrb_file_open without the GVL (opening a file may block). */
+typedef struct {
+    request_rec *r;
+    const apr_array_header_t *roots;
+    const char *path;
+    apr_file_t *f;
+    apr_off_t len;
+    apr_status_t rv;
+    modrb_file_rc_t rc;
+} modrb_file_args_t;
+
+static void *modrb_file_open_nogvl(void *p) {
+    modrb_file_args_t *a = p;
+
+    a->rc = modrb_file_open(a->r, a->roots, a->path, &a->f, &a->len, &a->rv);
+
+    return NULL;
+}
+
+/*
+ * mod_rb answers the request itself (status 404 or 500) instead of sending
+ * the app's response: logged here with the reason, then a raise that unwinds
+ * through the body's close like any failure before the commit; the worker
+ * doesn't log it again (ctx->refused).
+ */
+static void modrb_refuse(modrb_call_ctx_t *ctx, int status, int level,
+                         apr_status_t rv, const char *fmt, ...) {
+    request_rec *r = ctx->req->r;
+    const char *msg;
+    va_list ap;
+
+    va_start(ap, fmt);
+    msg = apr_pvsprintf(r->pool, fmt, ap);
+    va_end(ap);
+
+    ap_log_rerror(APLOG_MARK, level, rv, r, "mod_rb: %s", msg);
+    ctx->req->status = status;
+    ctx->refused = 1;
+    rb_raise(rb_eRuntimeError, "%s", msg);
+}
+
+/*
+ * Step 5c: is the response body a file httpd should send? Two ways in, both
+ * only under RubySendfileRoot:
+ *
+ * - An X-Sendfile response header (the app's own, Rack::Sendfile's, or a
+ *   proxied upstream's). It is always removed, so a server path never
+ *   reaches the client. The app meant a file, so a file that can't be sent
+ *   is mod_rb's answer: 404 if it doesn't exist, 500 otherwise (no roots,
+ *   relative, outside every root, not a regular file, or a 206 /
+ *   Content-Range, which a whole file can't be).
+ * - A body that responds to to_path (Rails' send_file, Rack::Files), only
+ *   for a 200 without Content-Range: Rack::Files answers a Range itself with
+ *   a 206 whose body yields only the requested bytes (rack files.rb:104-106,
+ *   a BaseIterator without to_path), and a whole file must never go out under
+ *   a part's status or Content-Range. to_path is only an option (SPEC.rdoc
+ *   :238), so any refusal falls back to each, logged at debug.
+ *
+ * Returns 1 with req->file set (the body is then never iterated; its close
+ * still runs), 0 to send the body through each.
+ */
+static int modrb_file_response(modrb_call_ctx_t *ctx, int status) {
+    request_rec *r = ctx->req->r;
+    modrb_dir_cfg_t *dcfg = ap_get_module_config(r->per_dir_config, &rb_module);
+    const apr_array_header_t *roots =
+        dcfg != NULL ? dcfg->sendfile_roots : NULL;
+    const char *header = apr_table_get(r->headers_out, "X-Sendfile");
+    int bodyless = status < 200 || status == 204 || status == 304;
+    int partial = status == HTTP_PARTIAL_CONTENT ||
+                  apr_table_get(r->headers_out, "Content-Range") != NULL;
+    modrb_file_args_t a;
+
+    a.r = r;
+    a.roots = roots;
+    a.f = NULL;
+    a.len = 0;
+
+    if (header != NULL) {
+        a.path = apr_pstrdup(r->pool, header);
+        apr_table_unset(r->headers_out, "X-Sendfile");
+
+        if (bodyless) {
+            return 0;
+        }
+
+        if (roots == NULL) {
+            modrb_refuse(ctx, HTTP_INTERNAL_SERVER_ERROR, APLOG_ERR, 0,
+                         "X-Sendfile %s: no RubySendfileRoot for this location",
+                         ap_escape_logitem(r->pool, a.path));
+        }
+
+        if (partial) {
+            modrb_refuse(ctx, HTTP_INTERNAL_SERVER_ERROR, APLOG_ERR, 0,
+                         "X-Sendfile %s with status %d%s: a whole file can't "
+                         "be sent as a part",
+                         ap_escape_logitem(r->pool, a.path), status,
+                         status == HTTP_PARTIAL_CONTENT ? ""
+                                                        : " and Content-Range");
+        }
+    } else {
+        VALUE p;
+
+        if (roots == NULL || status != HTTP_OK || partial ||
+            !rb_respond_to(ctx->body, rb_intern("to_path"))) {
+            return 0;
+        }
+
+        p = rb_funcall(ctx->body, rb_intern("to_path"), 0);
+        if (NIL_P(p)) {
+            return 0;
+        }
+
+        if (!RB_TYPE_P(p, T_STRING)) {
+            rb_raise(rb_eTypeError, "body's to_path returned %s, not a String",
+                     rb_obj_classname(p));
+        }
+
+#ifdef _WIN32
+        /* APR takes UTF-8 paths on Windows. */
+        p = rb_str_export_to_enc(p, rb_utf8_encoding());
+#endif
+
+        if (memchr(RSTRING_PTR(p), '\0', (size_t)RSTRING_LEN(p)) != NULL) {
+            RB_GC_GUARD(p);
+            return 0;
+        }
+
+        a.path =
+            apr_pstrmemdup(r->pool, RSTRING_PTR(p), (apr_size_t)RSTRING_LEN(p));
+        RB_GC_GUARD(p);
+    }
+
+    rb_thread_call_without_gvl(modrb_file_open_nogvl, &a, NULL, NULL);
+
+    if (a.rc == MODRB_FILE_OK) {
+        ctx->req->file = a.f;
+        ctx->req->file_len = a.len;
+        return 1;
+    }
+
+    if (header == NULL) {
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, a.rv, r,
+                      "mod_rb: to_path %s not used (%s); sending the body "
+                      "through each",
+                      ap_escape_logitem(r->pool, a.path),
+                      modrb_file_rc_text(a.rc));
+        return 0;
+    }
+
+    if (a.rc == MODRB_FILE_NOT_FOUND) {
+        modrb_refuse(ctx, HTTP_NOT_FOUND, APLOG_INFO, a.rv, "X-Sendfile %s: %s",
+                     ap_escape_logitem(r->pool, a.path),
+                     modrb_file_rc_text(a.rc));
+    }
+
+    modrb_refuse(ctx, HTTP_INTERNAL_SERVER_ERROR, APLOG_ERR, a.rv,
+                 "X-Sendfile %s: %s", ap_escape_logitem(r->pool, a.path),
+                 modrb_file_rc_text(a.rc));
+
+    return 0; /* not reached */
+}
+
 /*
  * The app's call and its response: status, headers, each. From the moment
  * the app has returned a body, ctx->body holds it, so modrb_close_body
@@ -757,6 +919,15 @@ static VALUE modrb_run_app(VALUE arg) {
     rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
 
     ctx->status = status;
+
+    /* Step 5c: a file body goes to httpd whole, with Content-Length; the
+     * worker is free as soon as the body's close has run. */
+    if (modrb_file_response(ctx, status)) {
+        modrb_raise_if_timed_out(ctx);
+        modrb_commit(ctx, 1);
+        RB_GC_GUARD(triple);
+        return Qtrue;
+    }
 
     /*
      * Rack 3's own signal (SPEC.rdoc:230, :246): a body that responds to

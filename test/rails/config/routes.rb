@@ -42,4 +42,14 @@ Rails.application.routes.draw do
     post "raw", to: "uploads#raw"
     post "raw_fail", to: "uploads#raw_fail"                  # reads, then raises/kills/sleeps
   end
+
+  # Step 5c (heavy): file bodies and X-Sendfile (RubySendfileRoot in the fixture)
+  scope "heavy/sf", controller: "sendfile", as: "sendfile" do
+    get "xsendfile"                                           # X-Sendfile header, empty body
+    get "narrow/xsendfile", action: :xsendfile                # another root only (narrowed)
+    get "outside/:mb", action: :outside                       # finite (send_file, to_path outside the roots)
+    get "via_link/:mb", action: :via_link                     # finite (send_file through a junction/symlink)
+    get "deleted/:mb", action: :deleted                       # finite (send_file, deleted while sent)
+  end
+  mount Rack::Files.new(Rails.root.join("tmp", "fixtures").to_s), at: "/heavy/sf/files" # to_path; 206 bodies are each-only
 end

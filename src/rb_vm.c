@@ -836,6 +836,7 @@ static VALUE modrb_worker_loop(VALUE arg) {
         ctx.close_err = Qnil;
         ctx.committed = 0;
         ctx.client_gone = 0;
+        ctx.refused = 0;
         ctx.sent = 0;
 
         /* A kill during the request is re-thrown by modrb_protect before
@@ -848,7 +849,10 @@ static VALUE modrb_worker_loop(VALUE arg) {
         failed = state != 0 || v != Qtrue;
 
         if (failed) {
-            if (ctx.client_gone) {
+            if (ctx.refused) {
+                /* Already logged with the reason (modrb_refuse). */
+                rb_set_errinfo(Qnil);
+            } else if (ctx.client_gone) {
                 /* The client's doing, not the app's: info, no trace. */
                 ap_log_error(APLOG_MARK, APLOG_INFO, 0, vm->s,
                              "mod_rb: client went away after %" APR_OFF_T_FMT

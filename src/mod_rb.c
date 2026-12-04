@@ -2,8 +2,13 @@
 
 #include "mod_rb.h"
 
+#include "apr_portable.h" /* apr_os_file_get */
 #ifdef _WIN32
-#include <windows.h> /* MultiByteToWideChar, SecureZeroMemory */
+/* MultiByteToWideChar, SecureZeroMemory, GetFinalPathNameByHandleW */
+#include <windows.h>
+#else
+#include <limits.h> /* PATH_MAX */
+#include <unistd.h> /* readlink */
 #endif
 #include <errno.h>  /* EILSEQ, errno */
 #include <stddef.h> /* offsetof */
@@ -38,6 +43,10 @@ static void *modrb_merge_dir_cfg(apr_pool_t *p, void *basev, void *addv) {
         add->idle_timeout >= 0 ? add->idle_timeout : base->idle_timeout;
     merged->input_memory =
         add->input_memory >= 0 ? add->input_memory : base->input_memory;
+    /* A section that sets any RubySendfileRoot replaces the outer list, so
+     * an inner location can narrow it (step 5c). */
+    merged->sendfile_roots = add->sendfile_roots != NULL ? add->sendfile_roots
+                                                         : base->sendfile_roots;
 
     return merged;
 }
@@ -448,6 +457,284 @@ static const char *modrb_set_temp_dir(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+/*
+ * Step 5c: the canonical path of an open file or directory, read from the
+ * handle itself, so every junction or symlink on the way is resolved and
+ * nothing can change between the containment check and the open. Both the
+ * roots (at config time) and the files (per request) come from here, so the
+ * two compare byte for byte: on Windows FILE_NAME_NORMALIZED gives each
+ * component's on-disk case and the same \\?\ prefix. NULL if unknown.
+ */
+#ifdef _WIN32
+static const char *modrb_final_path_handle(apr_pool_t *p, HANDLE h) {
+    DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD n = GetFinalPathNameByHandleW(h, NULL, 0, flags);
+    wchar_t *w;
+    char *out;
+    int len;
+
+    if (n == 0) {
+        return NULL;
+    }
+
+    w = apr_palloc(p, ((apr_size_t)n + 1) * sizeof(wchar_t));
+    if (GetFinalPathNameByHandleW(h, w, n + 1, flags) == 0) {
+        return NULL;
+    }
+
+    len = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) {
+        return NULL;
+    }
+
+    out = apr_palloc(p, (apr_size_t)len);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, len, NULL, NULL);
+
+    return out;
+}
+
+/* A directory's final path (RubySendfileRoot, at config time). */
+static const char *modrb_final_dir(apr_pool_t *p, const char *dir) {
+    int n =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, NULL, 0);
+    wchar_t *w;
+    HANDLE h;
+    const char *out;
+
+    if (n <= 0) {
+        return NULL;
+    }
+
+    w = apr_palloc(p, (apr_size_t)n * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, w, n);
+
+    /* FILE_FLAG_BACKUP_SEMANTICS is what opens a directory. */
+    h = CreateFileW(w, FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+
+    out = modrb_final_path_handle(p, h);
+    CloseHandle(h);
+
+    return out;
+}
+#else
+static const char *modrb_final_dir(apr_pool_t *p, const char *dir) {
+    char *real = realpath(dir, NULL);
+    const char *out;
+
+    if (real == NULL) {
+        return NULL;
+    }
+
+    out = apr_pstrdup(p, real);
+    free(real);
+
+    return out;
+}
+#endif
+
+/* The final path of an open file (per request). Linux reads it from
+ * /proc/self/fd; other Unix systems resolve the name with realpath instead,
+ * so there a symlink swapped between the open and that call can slip past
+ * the containment check (the usual race; Linux and Windows have none). */
+static const char *modrb_final_path_file(apr_pool_t *p, apr_file_t *f,
+                                         const char *path) {
+#ifdef _WIN32
+    apr_os_file_t h;
+
+    (void)path;
+    if (apr_os_file_get(&h, f) != APR_SUCCESS) {
+        return NULL;
+    }
+
+    return modrb_final_path_handle(p, h);
+#elif defined(__linux__)
+    apr_os_file_t fd;
+    char link[64];
+    char buf[PATH_MAX];
+    ssize_t n;
+
+    (void)path;
+    if (apr_os_file_get(&fd, f) != APR_SUCCESS) {
+        return NULL;
+    }
+
+    apr_snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    n = readlink(link, buf, sizeof(buf) - 1);
+    if (n <= 0 || n >= (ssize_t)sizeof(buf) - 1) {
+        return NULL;
+    }
+
+    return apr_pstrmemdup(p, buf, (apr_size_t)n);
+#else
+    (void)f;
+    return modrb_final_dir(p, path);
+#endif
+}
+
+/* path is root itself or lies below it. Both are final paths. */
+static int modrb_path_under(const char *path, const char *root) {
+    apr_size_t n = strlen(root);
+
+    if (n == 0 || strncmp(path, root, n) != 0) {
+        return 0;
+    }
+
+    if (root[n - 1] == '/' || root[n - 1] == '\\') {
+        return 1; /* a drive or file system root */
+    }
+
+    return path[n] == '/' || path[n] == '\\';
+}
+
+/*
+ * RubySendfileRoot <dir> (step 5c): a directory whose files the app may hand
+ * to httpd to send, as a body's to_path or an X-Sendfile header. Repeatable;
+ * a section that sets any replaces the outer section's list. Relative paths
+ * resolve against ServerRoot. The directory must exist; its final path
+ * (junctions and symlinks resolved) is what files are checked against.
+ */
+static const char *modrb_add_sendfile_root(cmd_parms *cmd, void *dcfg,
+                                           const char *arg) {
+    modrb_dir_cfg_t *cfg = dcfg;
+    apr_finfo_t finfo;
+    apr_status_t rv;
+    const char *dir;
+    const char *final;
+
+    dir = ap_server_root_relative(cmd->pool, arg);
+    if (dir == NULL) {
+        return apr_pstrcat(cmd->pool, "RubySendfileRoot: invalid path ", arg,
+                           NULL);
+    }
+
+    rv = apr_stat(&finfo, dir, APR_FINFO_TYPE, cmd->temp_pool);
+    if (rv != APR_SUCCESS) {
+        return apr_psprintf(
+            cmd->pool, "RubySendfileRoot: %s does not exist (%pm)", dir, &rv);
+    }
+
+    if (finfo.filetype != APR_DIR) {
+        return apr_psprintf(cmd->pool,
+                            "RubySendfileRoot: %s is not a directory", dir);
+    }
+
+    final = modrb_final_dir(cmd->pool, dir);
+    if (final == NULL) {
+        return apr_psprintf(cmd->pool, "RubySendfileRoot: could not resolve %s",
+                            dir);
+    }
+
+    if (cfg->sendfile_roots == NULL) {
+        cfg->sendfile_roots =
+            apr_array_make(cmd->pool, 2, sizeof(const char *));
+    }
+
+    APR_ARRAY_PUSH(cfg->sendfile_roots, const char *) = final;
+
+    return NULL;
+}
+
+const char *modrb_file_rc_text(modrb_file_rc_t rc) {
+    switch (rc) {
+    case MODRB_FILE_OK:
+        return "ok";
+    case MODRB_FILE_RELATIVE:
+        return "not an absolute path";
+    case MODRB_FILE_NOT_FOUND:
+        return "no such file";
+    case MODRB_FILE_NOT_REGULAR:
+        return "not a regular file";
+    case MODRB_FILE_OUTSIDE:
+        return "outside every RubySendfileRoot";
+    default:
+        return "could not be opened";
+    }
+}
+
+/*
+ * Step 5c: open path for a file response, if it is a regular file whose
+ * final path lies under one of roots. Called by the worker before the
+ * commit, without the GVL; the file lives in r->pool, as with httpd's own
+ * default handler, so core's setaside of file buckets and the pool's
+ * cleanup handle its lifetime (never closed explicitly once sent). On
+ * Windows APR opens with FILE_SHARE_DELETE (apr open.c:345-346), so the app
+ * may delete the file while it is being sent.
+ */
+modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
+                                const char *path, apr_file_t **fp,
+                                apr_off_t *len, apr_status_t *rv) {
+    const char *rootpart;
+    const char *rest = path;
+    const char *final;
+    apr_file_t *f;
+    apr_finfo_t finfo;
+    int i;
+
+    *rv = APR_SUCCESS;
+    *fp = NULL;
+
+    if (roots == NULL || roots->nelts == 0) {
+        return MODRB_FILE_OUTSIDE;
+    }
+
+    if (apr_filepath_root(&rootpart, &rest, 0, r->pool) != APR_SUCCESS) {
+        return MODRB_FILE_RELATIVE;
+    }
+
+    *rv = apr_file_open(&f, path,
+                        APR_FOPEN_READ | APR_FOPEN_BINARY |
+                            APR_FOPEN_SENDFILE_ENABLED,
+                        APR_OS_DEFAULT, r->pool);
+    if (*rv != APR_SUCCESS) {
+        apr_status_t srv = apr_stat(&finfo, path, APR_FINFO_TYPE, r->pool);
+
+        if (APR_STATUS_IS_ENOENT(*rv) || APR_STATUS_IS_ENOTDIR(*rv) ||
+            APR_STATUS_IS_ENOENT(srv)) {
+            return MODRB_FILE_NOT_FOUND;
+        }
+
+        if (srv == APR_SUCCESS && finfo.filetype != APR_REG) {
+            return MODRB_FILE_NOT_REGULAR; /* Windows won't open a dir */
+        }
+
+        return MODRB_FILE_ERROR;
+    }
+
+    *rv = apr_file_info_get(&finfo, APR_FINFO_TYPE | APR_FINFO_SIZE, f);
+    if (*rv != APR_SUCCESS) {
+        apr_file_close(f);
+        return MODRB_FILE_ERROR;
+    }
+
+    if (finfo.filetype != APR_REG) {
+        apr_file_close(f);
+        return MODRB_FILE_NOT_REGULAR;
+    }
+
+    final = modrb_final_path_file(r->pool, f, path);
+    if (final == NULL) {
+        apr_file_close(f);
+        return MODRB_FILE_ERROR;
+    }
+
+    for (i = 0; i < roots->nelts; i++) {
+        if (modrb_path_under(final, APR_ARRAY_IDX(roots, i, const char *))) {
+            *fp = f;
+            *len = finfo.size;
+            return MODRB_FILE_OK;
+        }
+    }
+
+    apr_file_close(f);
+
+    return MODRB_FILE_OUTSIDE;
+}
+
 static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
@@ -476,6 +763,10 @@ static const command_rec modrb_cmds[] = {
     AP_INIT_TAKE1("RubyInputMemory", modrb_set_input_memory, NULL, ACCESS_CONF,
                   "Largest request body kept in memory, in bytes; larger "
                   "ones go to a file in RubyTempDir (0: always)"),
+    AP_INIT_TAKE1("RubySendfileRoot", modrb_add_sendfile_root, NULL,
+                  ACCESS_CONF,
+                  "Directory whose files the app may have httpd send (a "
+                  "body's to_path, an X-Sendfile header); repeatable"),
     {NULL}};
 
 /*
@@ -1035,6 +1326,37 @@ static int modrb_send_body(request_rec *r, modrb_req_t *req) {
     apr_bucket_brigade *bb = apr_brigade_create(r->pool, c->bucket_alloc);
     apr_off_t sent = 0;
 
+    /*
+     * Step 5c: the body is a file (the worker committed with eof and has
+     * moved on). One brigade, file buckets plus EOS, as httpd's default
+     * handler sends a static file: Content-Length from the file's size
+     * (replacing the app's, e.g. Rack::Sendfile's "0"), EnableSendfile and
+     * EnableMMAP apply, HEAD drops the body, and httpd's byterange filter
+     * serves Range requests (finding 31: for file bodies only).
+     */
+    if (req->file != NULL) {
+        apr_status_t rv;
+
+        apr_table_unset(r->headers_out, "Content-Length");
+        ap_set_content_length(r, req->file_len);
+
+        if (req->file_len > 0) {
+            apr_brigade_insert_file(bb, req->file, 0, req->file_len, r->pool);
+        }
+        APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
+
+        rv = ap_pass_brigade(r->output_filters, bb);
+        apr_brigade_cleanup(bb);
+
+        if (rv != APR_SUCCESS || c->aborted) {
+            ap_log_rerror(APLOG_MARK, APLOG_INFO, rv, r,
+                          "mod_rb: sending the file response failed (client "
+                          "gone or too slow)");
+        }
+
+        return OK;
+    }
+
     for (;;) {
         modrb_chunk_t *list;
         int eof;
@@ -1243,6 +1565,17 @@ static int modrb_handler(request_rec *r) {
         int rc;
 
         r->status = status;
+
+        /* Finding 31: httpd's byterange filter serves Range on any 200
+         * that reaches it in one brigade with EOS, which for an app's body
+         * depended on whether it ended before the commit. Ranges are for
+         * file bodies only (step 5c); the app has already seen the header,
+         * and an app that answers a Range itself sets Content-Range, which
+         * the filter leaves alone anyway. */
+        if (req->file == NULL) {
+            apr_table_unset(r->headers_in, "Range");
+        }
+
         rc = modrb_send_body(r, req);
         modrb_req_release(req);
 

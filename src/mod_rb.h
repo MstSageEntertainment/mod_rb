@@ -88,6 +88,10 @@ typedef struct {
     int idle_timeout; /* RubyIdleTimeout: longest gap once it started; -1:
                          unset (RubyTimeout's value) */
     apr_off_t input_memory; /* RubyInputMemory; -1: unset (the default) */
+    /* RubySendfileRoot (step 5c): the directories' canonical final paths
+     * (const char *), resolved at config time. NULL: none set here (the
+     * parent's list applies); a section that sets any replaces it. */
+    apr_array_header_t *sendfile_roots;
 } modrb_dir_cfg_t;
 
 /*
@@ -200,6 +204,12 @@ typedef struct {
     int broken;      /* failed after the commit: the handler truncates */
     int client_gone; /* sending failed: the worker's next chunk raises */
     int wake;        /* modrb_chan_unblock: end the worker's space wait */
+    /* Step 5c: the response body is this file (to_path or X-Sendfile under
+     * RubySendfileRoot), opened in r->pool by the worker before the commit,
+     * which then commits with eof; the handler sends it with file buckets.
+     * NULL: the body came through the channel. */
+    apr_file_t *file;
+    apr_off_t file_len;
 } modrb_req_t;
 
 /*
@@ -247,6 +257,23 @@ void modrb_chan_unblock(void *data);
 void modrb_chan_commit(modrb_req_t *req, int status, int eof);
 void modrb_chan_end(modrb_req_t *req);
 void modrb_chan_free(modrb_chunk_t *c);
+
+/* mod_rb.c: a file response under RubySendfileRoot (step 5c; plain C, no
+ * Ruby, so the worker calls it without the GVL; it uses r->pool, which the
+ * worker owns until the commit) */
+typedef enum {
+    MODRB_FILE_OK = 0,
+    MODRB_FILE_RELATIVE,    /* not an absolute path */
+    MODRB_FILE_NOT_FOUND,   /* no such file (or a path component is missing) */
+    MODRB_FILE_NOT_REGULAR, /* a directory, device, pipe... */
+    MODRB_FILE_OUTSIDE,     /* its final path is under no RubySendfileRoot */
+    MODRB_FILE_ERROR        /* anything else; see rv */
+} modrb_file_rc_t;
+
+modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
+                                const char *path, apr_file_t **fp,
+                                apr_off_t *len, apr_status_t *rv);
+const char *modrb_file_rc_text(modrb_file_rc_t rc);
 
 /* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,

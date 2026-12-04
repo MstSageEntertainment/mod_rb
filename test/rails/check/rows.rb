@@ -37,6 +37,9 @@ OptionParser.new do |o|
   # RubyTempDir, when the server runs on this machine: the failure rows then
   # check that no spool file is left behind.
   o.on("--spool DIR") { |v| opts[:spool] = v }
+  # The same app mounted with no RubySendfileRoot (the mod_rb fixture's
+  # /norootrb), for the X-Sendfile-without-roots row; INFO without it.
+  o.on("--noroot URL") { |v| opts[:noroot] = v }
 end.parse!
 BASE = URI(ARGV.fetch(0) { abort "usage: ruby check/rows.rb BASE [options]" }.chomp("/"))
 SERVER = opts[:server]
@@ -44,6 +47,9 @@ T = opts[:timeout]
 IDLE = opts[:idle]
 MEM = opts[:input_memory]
 SPOOL = opts[:spool]
+NOROOT = opts[:noroot] && URI(opts[:noroot].chomp("/"))
+# The app's tmp/fixtures, when the server runs from this checkout.
+FIXTURES = File.expand_path("../tmp/fixtures", __dir__)
 
 # The app's fixture content (Fixtures::LINE repeated).
 LINE = (("0123456789abcdef" * 4)[0, 63] + "\n").b
@@ -65,8 +71,11 @@ def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 # framing (:length / :chunked / :close), bytes, sha256, aborted (the body
 # ended early: an EOF inside a chunked or Content-Length body), ttfb, total,
 # events (arrival times of "\n\n"-terminated events or lines, see split:).
-def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, jar: nil, split: nil, read_timeout: 60)
-  uri = URI("#{BASE}#{path}")
+# pace: seconds to sleep after each segment read (a slow client).
+# base: another mount of the app (default BASE).
+def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, jar: nil, split: nil, read_timeout: 60,
+             pace: nil, base: BASE)
+  uri = URI("#{base}#{path}")
   req = Net::HTTP.const_get(method.capitalize).new(uri)
   headers.each { |k, v| req[k] = v }
   req["Cookie"] = jar.map { |k, v| "#{k}=#{v}" }.join("; ") if jar && !jar.empty?
@@ -105,6 +114,7 @@ def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, 
             buf = buf.split(split, -1).last.to_s
           end
           r[:body] = (r[:body] || +"") << seg if r[:bytes] <= 65_536
+          sleep pace if pace
         end
       rescue EOFError, Net::ReadTimeout, Errno::ECONNRESET, Net::HTTPBadResponse
         r[:aborted] = true
@@ -241,11 +251,37 @@ row "render 32 KB (finite)", get: "/render/32", status: 200, framing: :length, m
 row "render 1 MB (finite)", get: "/render/1024", status: 200, min_bytes: 1024 * 1024
 row "send_data 64 KB (to_ary)", get: "/data/64", status: 200, framing: :length, bytes: 65_536, sha256: fixture_sha(65_536)
 row "send_data 10 MB (to_ary)", get: "/data/10240", status: 200, bytes: 10 << 20, sha256: fixture_sha(10 << 20)
-# Rails sets no Content-Length on these; Puma computes one. mod_rb sends a
-# to_path body chunked until step 5c, and a one-chunk to_ary body with
-# Content-Length only if its end reaches the handler before the commit does.
-row "send_file 1 MiB (to_path)", get: "/file/small", status: 200, bytes: 1 << 20, sha256: fixture_sha(1 << 20),
-    puma: { framing: :length }
+# Rails sets no Content-Length on these. Both servers send a to_path body from
+# the file with Content-Length (mod_rb since step 5c, under RubySendfileRoot);
+# mod_rb sends a one-chunk to_ary body with Content-Length only if its end
+# reaches the handler before the commit does.
+row "send_file 1 MiB (to_path)", get: "/file/small", status: 200, framing: :length, bytes: 1 << 20,
+    sha256: fixture_sha(1 << 20)
+# HEAD: Rails' Rack::Head replaces every HEAD's body with [] (rack head.rb:17-19),
+# so no to_path reaches the server and send_file's HEAD has no Content-Length.
+row "send_file 1 MiB, HEAD", get: "/file/small" do
+  r = exchange("head", "/file/small")
+  [r, { status: 200, bytes: 0 }]
+end
+# Finding 31: a Range on an app's body is ignored (the full 200); httpd used to
+# serve it whenever the body ended before the commit. Puma never serves one.
+row "Range on send_data 64 KB (finding 31)" do
+  r = exchange("get", "/data/64", headers: { "Range" => "bytes=0-9" })
+  [r, { status: 200, bytes: 65_536, sha256: fixture_sha(65_536) }]
+end
+row "Range on an Enumerator stream (finding 31)" do
+  r = exchange("get", "/enum?n=2&gap=0", headers: { "Range" => "bytes=0-3" })
+  [r, { status: 200, includes: "line 1" }]
+end
+# A file body serves ranges (httpd's byterange filter over the file); Puma
+# answers the whole file.
+row "send_file 1 MiB with Range (httpd's 206)" do
+  r = exchange("get", "/file/small", headers: { "Range" => "bytes=100-199" })
+  want = (LINE * 4).byteslice(100 % 64, 100)
+  [r, { mod_rb: { status: 206, bytes: 100, sha256: Digest::SHA256.hexdigest(want),
+                  check: ->(x) { x[:headers]["content-range"] == ["bytes 100-199/#{1 << 20}"] || "content-range #{x[:headers]['content-range'].inspect}" } },
+        puma: { status: 200, bytes: 1 << 20 } }]
+end
 row "Enumerator, 5 lines 0.5 s apart (stream)", get: "/enum?n=5&gap=0.5", split: /\n/, status: 200,
     framing: :chunked, events: { n: 5, gap: 0.5 }
 row "SSE, 6 events 0.5 s apart (Live)", get: "/sse?n=6&gap=0.5", split: /\n\n/, status: 200,
@@ -378,8 +414,8 @@ row "heavy: swallowed timeout", heavy: true, get: "/heavy/swallow?s=#{T + 2}",
     mod_rb: { status: 500, max_total: T + 1.5 }, puma: { status: 200 }
 row "heavy: send_data 100 MB", heavy: true, get: "/heavy/huge_data/100", status: 200,
     bytes: 100 << 20, sha256: fixture_sha(100 << 20)
-row "heavy: send_file 100 MB", heavy: true, get: "/heavy/huge_file/100", status: 200,
-    bytes: 100 << 20, sha256: fixture_sha(100 << 20), puma: { framing: :length }
+row "heavy: send_file 100 MB", heavy: true, get: "/heavy/huge_file/100", status: 200, framing: :length,
+    bytes: 100 << 20, sha256: fixture_sha(100 << 20)
 row "heavy: SSE, 4 events 1 s apart", heavy: true, get: "/heavy/sse_long?n=4&gap=1", split: /\n\n/,
     status: 200, framing: :chunked, events: { n: 4, gap: 1.0 }
 row "heavy: raw body, chunked 50 MB", heavy: true do
@@ -450,6 +486,99 @@ row "heavy: client hangs up halfway through a spooled upload", heavy: true do
   [r, { aborted: true, status: 0, check: ->(_) { left.empty? || "spool files left: #{left.size}" } }]
 end
 row "heavy: after the kill, the app still answers", heavy: true, get: "/", status: 200
+
+# Step 5c: file bodies and X-Sendfile under RubySendfileRoot (the fixture's
+# tmp/fixtures; tmp/narrow alone under /heavy/sf/narrow). Puma has no
+# X-Sendfile (it sends the empty body with the header): INFO there.
+no_xsendfile = ->(x) { x[:headers].to_h["x-sendfile"].nil? || "X-Sendfile reached the client" }
+row "heavy: X-Sendfile inside the root", heavy: true do
+  r = exchange("get", "/heavy/sf/xsendfile?kind=inside&mb=1")
+  [r, { mod_rb: { status: 200, framing: :length, bytes: 1 << 20, sha256: fixture_sha(1 << 20), check: no_xsendfile },
+        puma: { info: true } }]
+end
+# [kind and query, status]: mod_rb's own answer, and the header never leaks.
+[["outside the roots", "kind=outside", 500],
+ ["relative path", "kind=relative", 500],
+ ["missing file", "kind=missing", 404],
+ ["a directory", "kind=dir", 500],
+ ["through a junction/symlink to outside", "kind=link", 500],
+ ["with status 206", "kind=inside&status=206", 500],
+ ["with a Content-Range", "kind=inside&cr=1", 500]].each do |name, query, status|
+  row "heavy: X-Sendfile #{name}", heavy: true do
+    r = exchange("get", "/heavy/sf/xsendfile?#{query}&mb=1")
+    [r, { mod_rb: { status: status, check: no_xsendfile }, puma: { info: true } }]
+  end
+end
+row "heavy: X-Sendfile in a narrowed location (its root)", heavy: true do
+  r = exchange("get", "/heavy/sf/narrow/xsendfile?kind=narrow&mb=1")
+  [r, { mod_rb: { status: 200, framing: :length, bytes: 1 << 20, sha256: fixture_sha(1 << 20), check: no_xsendfile },
+        puma: { info: true } }]
+end
+row "heavy: X-Sendfile in a narrowed location (the outer root)", heavy: true do
+  r = exchange("get", "/heavy/sf/narrow/xsendfile?kind=inside&mb=1")
+  [r, { mod_rb: { status: 500, check: no_xsendfile }, puma: { info: true } }]
+end
+row "heavy: X-Sendfile with no RubySendfileRoot", heavy: true do
+  next [{ status: 0, events: [], bytes: 0, aborted: false }, { info: true }] unless NOROOT
+
+  r = exchange("get", "/heavy/sf/xsendfile?kind=inside&mb=1", base: NOROOT)
+  [r, { mod_rb: { status: 500, check: no_xsendfile }, puma: { info: true } }]
+end
+# to_path refused: the body goes through each (chunked), still correct.
+row "heavy: send_file outside the roots (each)", heavy: true, get: "/heavy/sf/outside/1", status: 200,
+    bytes: 1 << 20, sha256: fixture_sha(1 << 20), mod_rb: { framing: :chunked }, puma: { framing: :length }
+row "heavy: send_file through a junction/symlink (each)", heavy: true, get: "/heavy/sf/via_link/1", status: 200,
+    bytes: 1 << 20, sha256: fixture_sha(1 << 20), mod_rb: { framing: :chunked }, puma: { framing: :length }
+# Rack::Files: the whole file is to_path; a Range is answered by Rack::Files
+# itself with a 206 whose body has no to_path, so it goes through each.
+row "heavy: Rack::Files, whole file", heavy: true, get: "/heavy/sf/files/1m.bin", status: 200, framing: :length,
+    bytes: 1 << 20, sha256: fixture_sha(1 << 20)
+row "heavy: Rack::Files, Range (its own 206)", heavy: true do
+  r = exchange("get", "/heavy/sf/files/1m.bin", headers: { "Range" => "bytes=0-9" })
+  [r, { status: 206, bytes: 10, sha256: Digest::SHA256.hexdigest(LINE.byteslice(0, 10)),
+        check: ->(x) { x[:headers]["content-range"] == ["bytes 0-9/#{1 << 20}"] || "content-range #{x[:headers]['content-range'].inspect}" } }]
+end
+# The app deletes the file 0.3 s into a slow download (over 1 s); the client
+# still gets all of it and the file is gone afterwards: on Windows APR opens
+# with FILE_SHARE_DELETE. Under Puma on Windows the delete fails while Puma
+# holds the file (measured), so the copy stays: INFO there.
+row "heavy: send_file deleted while it is sent", heavy: true do
+  r = exchange("get", "/heavy/sf/deleted/100", pace: 0.0002, read_timeout: 30)
+  name = r[:headers].to_h["x-fixture-name"]&.first
+  [r, { status: 200, bytes: 100 << 20, sha256: fixture_sha(100 << 20), min_total: 1.0, puma: { info: true },
+        check: lambda { |_|
+          next "no X-Fixture-Name" unless name
+          next true unless File.directory?(FIXTURES)
+
+          !File.exist?(File.join(FIXTURES, name)) || "#{name} still exists"
+        } }]
+end
+# Three slow clients hold 1 GB downloads; a fourth request must still get a
+# worker at once (the file is httpd's to send). Before 5c each download kept
+# its worker until the client had read it all. Puma's threads write the
+# files themselves: INFO there.
+row "heavy: workers free during three slow 1 GB downloads", heavy: true do
+  # The 1 GiB fixture, made here when the server runs from this checkout
+  # (inside a request it could outlast RubyTimeout).
+  big = File.join(FIXTURES, "1024m.bin")
+  if File.directory?(FIXTURES) && File.size?(big) != 1 << 30
+    block = LINE * 16_384
+    File.open("#{big}.rows.tmp", "wb") { |io| 1024.times { io.write(block) } }
+    File.rename("#{big}.rows.tmp", big)
+  end
+  socks = Array.new(3) do
+    s = TCPSocket.new(BASE.host, BASE.port)
+    s.write("GET #{BASE.path}/heavy/huge_file/1024 HTTP/1.1\r\nHost: #{BASE.host}\r\nConnection: close\r\n\r\n")
+    s.readpartial(65_536)
+    s
+  end
+  sleep 1.0
+  r = exchange("get", "/heavy/slow?s=0", read_timeout: T + 10)
+  socks.each(&:close) # the clients go away mid-file
+  after = exchange("get", "/")
+  [r, { mod_rb: { status: 200, max_total: 1.5, check: ->(_) { after[:status] == 200 || "then / gave #{after[:status]}" } },
+        puma: { info: true } }]
+end
 # Live + kill (HeavyStreamController#live_kill): the body's stream is never
 # closed. mod_rb must end it at RubyTimeout with a 500; Puma never ends it
 # (INFO), and its stuck request then blocks the development reload below.

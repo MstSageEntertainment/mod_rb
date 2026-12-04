@@ -68,6 +68,8 @@ typedef struct {
     int finite;      /* the body responds to to_ary or to_path */
     int committed;   /* the response has started (modrb_chan_commit) */
     int client_gone; /* a chunk found the client gone (IOError raised) */
+    int refused;     /* mod_rb refused the response itself (an X-Sendfile it
+                        can't send) and logged why; req->status says how */
     apr_off_t sent;  /* body bytes handed to the channel */
 } modrb_call_ctx_t;
 

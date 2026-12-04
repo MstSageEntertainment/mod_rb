@@ -7,8 +7,10 @@ module Fixtures
   MIB = 1024 * 1024
   LOCK = Mutex.new
 
-  def self.path(mb)
-    dir = Rails.root.join("tmp", "fixtures")
+  # dir: "fixtures" (under RubySendfileRoot in the mod_rb fixture), "narrow"
+  # (the root of /heavy/sf/narrow only) or "outside" (under no root).
+  def self.path(mb, dir: "fixtures")
+    dir = Rails.root.join("tmp", dir)
     file = dir.join("#{mb}m.bin")
     return file.to_s if file.exist? && file.size == mb * MIB
 
@@ -22,6 +24,26 @@ module Fixtures
       File.rename(tmp, file)
     end
     file.to_s
+  end
+
+  # tmp/fixtures/link-out/<mb>m.bin, where link-out is a junction (Windows,
+  # mklink /J needs no elevation) or a symlink to tmp/outside: a path that
+  # looks inside the root but whose final path is outside it.
+  def self.link_path(mb)
+    path(mb, dir: "outside")
+    link = Rails.root.join("tmp", "fixtures", "link-out")
+    LOCK.synchronize do
+      unless File.exist?(link)
+        target = Rails.root.join("tmp", "outside").to_s
+        if Gem.win_platform?
+          system("cmd.exe", "/c", "mklink", "/J", link.to_s.tr("/", "\\"), target.tr("/", "\\"),
+                 out: File::NULL, exception: true)
+        else
+          File.symlink(target, link.to_s)
+        end
+      end
+    end
+    link.join("#{mb}m.bin").to_s
   end
 
   # The SHA-256 of n bytes of the repeating content (for the rows).

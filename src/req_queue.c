@@ -5,6 +5,9 @@
 
 #include "mod_rb.h"
 
+#include <stdlib.h> /* malloc, free */
+#include <string.h> /* memcpy */
+
 APLOG_USE_MODULE(rb);
 
 /* The child's VM, set once by modrb_vm_start (rb_vm.c) after the workers
@@ -15,9 +18,9 @@ void modrb_vm_set(modrb_vm_t *vm) { modrb_vm = vm; }
 
 /*
  * Answer every still-queued request with status and drop the queue's
- * reference to each. Writes only failed, status and done (plus a broadcast)
- * under that request's mutex, and its refs atomically; never touches r. An
- * entry a handler already abandoned is just released.
+ * reference to each. Writes only status and done (plus a broadcast) under
+ * that request's mutex, and its refs atomically; never touches r. An entry
+ * a handler already abandoned is just released.
  */
 void modrb_vm_drain(modrb_vm_t *vm, int status) {
     void *item;
@@ -29,7 +32,6 @@ void modrb_vm_drain(modrb_vm_t *vm, int status) {
         apr_thread_mutex_lock(req->mutex);
 
         if (!req->abandoned && !req->claimed && !req->done) {
-            req->failed = 1;
             req->status = status;
             req->done = 1;
             apr_thread_cond_broadcast(req->cond);
@@ -188,12 +190,17 @@ modrb_req_t *modrb_req_create(request_rec *r) {
     req->own = own;
     req->pool = r->pool;
     req->r = r;
+    req->s = r->server;
+    /* Escaped: it goes into error-log lines after the commit. */
+    req->what =
+        ap_escape_logitem(own, apr_pstrcat(own, r->method, " ", r->uri, NULL));
     req->queued = apr_time_now();
     apr_atomic_set32(&req->refs, 2);
 
     if (apr_thread_mutex_create(&req->mutex, APR_THREAD_MUTEX_DEFAULT, own) !=
             APR_SUCCESS ||
-        apr_thread_cond_create(&req->cond, own) != APR_SUCCESS) {
+        apr_thread_cond_create(&req->cond, own) != APR_SUCCESS ||
+        apr_thread_cond_create(&req->space_cond, own) != APR_SUCCESS) {
         apr_pool_destroy(own);
         return NULL;
     }
@@ -203,11 +210,136 @@ modrb_req_t *modrb_req_create(request_rec *r) {
 
 /*
  * Drop one reference. Callers have already unlocked req->mutex and touch
- * nothing in req afterwards; whoever drops the last one frees the pool, and
- * with it the mutex and cond.
+ * nothing in req afterwards; whoever drops the last one frees the chunks
+ * still queued and the pool, and with it the mutex and conds.
  */
 void modrb_req_release(modrb_req_t *req) {
     if (apr_atomic_dec32(&req->refs) == 0) {
+        modrb_chan_free(req->head);
         apr_pool_destroy(req->own);
     }
+}
+
+/*
+ * The chunk channel (step 5a). Plain C, so the worker calls it with or
+ * without the GVL; each function takes req->mutex for itself and never
+ * blocks while holding it, except modrb_chan_wait_room, which the worker
+ * calls without the GVL (rb_thread_call_without_gvl, modrb_chan_unblock).
+ * Chunks are malloc'd so that the handler can hand them to heap buckets
+ * without a copy, and so that nothing after the commit allocates from
+ * r->pool on the worker's thread.
+ */
+modrb_chunk_t *modrb_chunk_new(const char *data, apr_size_t len) {
+    modrb_chunk_t *c = malloc(sizeof(*c) + len);
+
+    if (c != NULL) {
+        c->next = NULL;
+        c->len = len;
+        memcpy(c->data, data, len);
+    }
+
+    return c;
+}
+
+void modrb_chan_free(modrb_chunk_t *c) {
+    while (c != NULL) {
+        modrb_chunk_t *next = c->next;
+
+        free(c);
+        c = next;
+    }
+}
+
+/* Queue a chunk (taking it over). Never waits: before the commit the
+ * channel holds less than MODRB_COMMIT_BYTES plus one chunk, and after it
+ * the worker first waits for room (modrb_chan_has_room/wait_room). */
+modrb_put_t modrb_chan_put(modrb_req_t *req, modrb_chunk_t *c) {
+    apr_thread_mutex_lock(req->mutex);
+
+    if (req->client_gone) {
+        apr_thread_mutex_unlock(req->mutex);
+        free(c);
+        return MODRB_PUT_GONE;
+    }
+
+    if (req->tail != NULL) {
+        req->tail->next = c;
+    } else {
+        req->head = c;
+    }
+
+    req->tail = c;
+    req->queued_bytes += c->len;
+
+    if (req->committed) {
+        apr_thread_cond_broadcast(req->cond);
+    }
+
+    apr_thread_mutex_unlock(req->mutex);
+
+    return MODRB_PUT_OK;
+}
+
+/* Whether a chunk of len bytes may be queued now. A chunk bigger than the
+ * limit goes into an empty channel. A gone client counts as room: the put
+ * then reports it. */
+int modrb_chan_has_room(modrb_req_t *req, apr_size_t len) {
+    int room;
+
+    apr_thread_mutex_lock(req->mutex);
+    room = req->client_gone || req->queued_bytes == 0 ||
+           req->queued_bytes + len <= MODRB_CHAN_LIMIT;
+    req->want = len;
+    apr_thread_mutex_unlock(req->mutex);
+
+    return room;
+}
+
+/* Without the GVL: wait until there is room for req->want bytes, the client
+ * is gone, or modrb_chan_unblock wakes it. The caller checks again. */
+void *modrb_chan_wait_room(void *data) {
+    modrb_req_t *req = data;
+
+    apr_thread_mutex_lock(req->mutex);
+
+    while (!req->client_gone && !req->wake && req->queued_bytes != 0 &&
+           req->queued_bytes + req->want > MODRB_CHAN_LIMIT) {
+        apr_thread_cond_wait(req->space_cond, req->mutex);
+    }
+
+    req->wake = 0;
+    apr_thread_mutex_unlock(req->mutex);
+
+    return NULL;
+}
+
+/* Unblocking function for modrb_chan_wait_room. Same contract as the other
+ * unblocking functions: no Ruby calls, any thread, any number of times. */
+void modrb_chan_unblock(void *data) {
+    modrb_req_t *req = data;
+
+    apr_thread_mutex_lock(req->mutex);
+    req->wake = 1;
+    apr_thread_cond_broadcast(req->space_cond);
+    apr_thread_mutex_unlock(req->mutex);
+}
+
+/* The response starts: status (headers are already in r) is final, and from
+ * here the worker no longer touches r. eof: the body has ended too. */
+void modrb_chan_commit(modrb_req_t *req, int status, int eof) {
+    apr_thread_mutex_lock(req->mutex);
+    req->status = status;
+    req->committed = 1;
+    req->eof = eof;
+    apr_thread_cond_broadcast(req->cond);
+    apr_thread_mutex_unlock(req->mutex);
+}
+
+/* After the commit: the body has ended. (A failure after the commit sets
+ * broken when the worker finishes the request.) */
+void modrb_chan_end(modrb_req_t *req) {
+    apr_thread_mutex_lock(req->mutex);
+    req->eof = 1;
+    apr_thread_cond_broadcast(req->cond);
+    apr_thread_mutex_unlock(req->mutex);
 }

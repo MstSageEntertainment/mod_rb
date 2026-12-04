@@ -77,8 +77,29 @@ typedef struct {
 typedef struct {
     const char *mount;
     int enabled;
-    int timeout;
+    int timeout;      /* RubyTimeout: arrival to the response's start */
+    int idle_timeout; /* RubyIdleTimeout: longest gap once it started; -1:
+                         unset (RubyTimeout's value) */
 } modrb_dir_cfg_t;
+
+/*
+ * Streaming (step 5a). The worker hands the body over in chunks; the handler
+ * may send only once the response is committed: when the body has ended, or
+ * MODRB_COMMIT_BYTES are queued. Until then a failure is still a clean 500
+ * (all or nothing for ordinary pages). Once committed, the worker waits
+ * (without the GVL) while MODRB_CHAN_LIMIT bytes are queued and the client
+ * hasn't taken them.
+ */
+#define MODRB_COMMIT_BYTES (64 * 1024)
+#define MODRB_CHAN_LIMIT (256 * 1024)
+
+/* One body chunk: malloc'd by the worker, freed by the bucket that sends
+ * it (or by whoever drops the channel). */
+typedef struct modrb_chunk {
+    struct modrb_chunk *next;
+    apr_size_t len;
+    char data[];
+} modrb_chunk_t;
 
 typedef struct {
     apr_thread_t *thread;
@@ -105,6 +126,9 @@ typedef struct {
     struct modrb_worker **exited;
     int n_exited;
     int sup_kick;
+    /* When the supervisor's current wait ends (0: no time limit), under
+     * sup_mutex: a worker whose request deadline is earlier kicks it. */
+    apr_time_t sup_wake_at;
 } modrb_vm_t;
 
 /*
@@ -113,26 +137,42 @@ typedef struct {
  * still queued. refs (handler + queue) is atomic, not under mutex; the last
  * release destroys own. claimed and abandoned are set under mutex: a worker
  * claims only if not abandoned, a handler abandons only if not claimed.
- * The body and result stay in r->pool (pool), which only a worker that has
- * claimed the request touches.
+ * The request body stays in r->pool (pool).
+ *
+ * Who touches r: a worker that has claimed the request, until it commits
+ * (status and headers are final, committed set under mutex); from then on
+ * only the handler, which sends the body. After the commit the worker
+ * touches only this record (own pool, the chunk channel, s and what), so the
+ * handler may return while the worker is still running the app or close.
  */
 typedef struct {
     apr_pool_t *own;
     volatile apr_uint32_t refs;
     apr_pool_t *pool;
     apr_thread_mutex_t *mutex;
-    apr_thread_cond_t *cond;
+    apr_thread_cond_t *cond;       /* handler waits: claimed, data, done */
+    apr_thread_cond_t *space_cond; /* worker waits: room in the channel */
     int claimed;
     int abandoned;
-    int done;
-    int failed;
-    const char *result;
-    apr_size_t len;
+    int done; /* the worker is finished; without a commit, a failure (status,
+                 or 0 for 500) */
     request_rec *r;
+    server_rec *s;    /* r->server, usable after the commit */
+    const char *what; /* "METHOD /uri" in own, for logs after the commit */
     const char *body;
     apr_size_t body_len;
     int status;
     apr_time_t queued;
+    /* The chunk channel, all under mutex. */
+    modrb_chunk_t *head;
+    modrb_chunk_t *tail;
+    apr_size_t queued_bytes;
+    apr_size_t want; /* the size of the chunk the worker waits to queue */
+    int committed;   /* status and headers final; the handler may send */
+    int eof;         /* the body has ended (set with or after committed) */
+    int broken;      /* failed after the commit: the handler truncates */
+    int client_gone; /* sending failed: the worker's next chunk raises */
+    int wake;        /* modrb_chan_unblock: end the worker's space wait */
 } modrb_req_t;
 
 /*
@@ -158,6 +198,21 @@ void modrb_refusals_flush_all(server_rec *s);
 void modrb_vm_drain(modrb_vm_t *vm, int status);
 modrb_req_t *modrb_req_create(request_rec *r);
 void modrb_req_release(modrb_req_t *req);
+
+/* req_queue.c: the chunk channel (plain C; any thread, req->mutex inside) */
+typedef enum {
+    MODRB_PUT_OK = 0,
+    MODRB_PUT_GONE /* the client went away; the chunk was not queued */
+} modrb_put_t;
+
+modrb_chunk_t *modrb_chunk_new(const char *data, apr_size_t len);
+modrb_put_t modrb_chan_put(modrb_req_t *req, modrb_chunk_t *c);
+int modrb_chan_has_room(modrb_req_t *req, apr_size_t len);
+void *modrb_chan_wait_room(void *data);
+void modrb_chan_unblock(void *data);
+void modrb_chan_commit(modrb_req_t *req, int status, int eof);
+void modrb_chan_end(modrb_req_t *req);
+void modrb_chan_free(modrb_chunk_t *c);
 
 /* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,

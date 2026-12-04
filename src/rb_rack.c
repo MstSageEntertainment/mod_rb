@@ -4,11 +4,6 @@
 
 APLOG_USE_MODULE(rb);
 
-static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, out)) {
-    rb_str_append(out, rb_obj_as_string(chunk));
-    return Qnil;
-}
-
 static void modrb_env_set(VALUE env, const char *key, const char *val) {
     rb_hash_aset(env, rb_str_new_cstr(key), rb_str_new_cstr(val ? val : ""));
 }
@@ -244,28 +239,42 @@ static const rb_data_type_t modrb_errors_type = {
     RUBY_TYPED_FREE_IMMEDIATELY,
 };
 
-static request_rec *modrb_errors_req(VALUE self) {
-    request_rec *r;
+static modrb_req_t *modrb_errors_req(VALUE self) {
+    modrb_req_t *req;
 
-    TypedData_Get_Struct(self, request_rec, &modrb_errors_type, r);
+    TypedData_Get_Struct(self, modrb_req_t, &modrb_errors_type, req);
 
-    return r;
+    return req;
 }
 
-static void modrb_errors_log(request_rec *r, VALUE str) {
+/*
+ * One rack.errors line, trailing newlines dropped, bounded by RSTRING_LEN
+ * (%.*s, which also stops at an embedded NUL, as the old copy's strlen did).
+ * No copy into r->pool: once the response has started the handler owns r
+ * and its pool (step 5a), so the line then goes to the server's log with
+ * the request named from the record.
+ */
+static void modrb_errors_log(modrb_req_t *req, VALUE str) {
     VALUE s = rb_obj_as_string(str);
-    char *msg = apr_pstrmemdup(r->pool, RSTRING_PTR(s), RSTRING_LEN(s));
-    apr_size_t n = strlen(msg);
-
-    RB_GC_GUARD(s);
+    const char *msg = RSTRING_PTR(s);
+    long n = RSTRING_LEN(s);
 
     while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) {
-        msg[--n] = '\0';
+        n--;
     }
 
     if (n > 0) {
-        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, "%s", msg);
+        if (req->committed) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, req->s,
+                         "mod_rb: rack.errors (%s, response started): %.*s",
+                         req->what, (int)n, msg);
+        } else {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, req->r, "%.*s", (int)n,
+                          msg);
+        }
     }
+
+    RB_GC_GUARD(s);
 }
 
 static VALUE modrb_errors_write(VALUE self, VALUE str) {
@@ -277,11 +286,11 @@ static VALUE modrb_errors_write(VALUE self, VALUE str) {
 }
 
 static VALUE modrb_errors_puts(int argc, VALUE *argv, VALUE self) {
-    request_rec *r = modrb_errors_req(self);
+    modrb_req_t *req = modrb_errors_req(self);
     int i;
 
     for (i = 0; i < argc; i++) {
-        modrb_errors_log(r, argv[i]);
+        modrb_errors_log(req, argv[i]);
     }
 
     return Qnil;
@@ -302,16 +311,107 @@ void modrb_rack_init(void) {
 }
 
 /*
- * The app's call and the whole buffered response: status, headers, each.
- * From the moment the app has returned a body, ctx->body holds it, so
- * modrb_close_body closes it whatever happens next (finding 26). Nothing
- * here touches req->status: a failure must not leave the app's status
- * behind for the handler to send (a 302 with the app's Location, a 204).
+ * The response starts (step 5a): status and headers are already in r and
+ * final, and from here this thread never touches r or r->pool again; the
+ * handler sends what is queued. eof: the whole body is queued (an ordinary
+ * page, which so keeps all or nothing). Otherwise RubyIdleTimeout takes
+ * over from RubyTimeout.
+ */
+static void modrb_commit(modrb_call_ctx_t *ctx, int eof) {
+    modrb_chan_commit(ctx->req, ctx->status, eof);
+    ctx->committed = 1;
+
+    if (!eof) {
+        modrb_deadline_set(ctx->vm, ctx->dl,
+                           ctx->idle_secs > 0
+                               ? apr_time_now() +
+                                     apr_time_from_sec(ctx->idle_secs)
+                               : 0,
+                           1, ctx->idle_secs);
+    }
+}
+
+/* The supervisor raised ModRb::Timeout and the app rescued it (Rails' error
+ * pages rescue Exception): the request fails all the same. */
+static void modrb_raise_if_timed_out(modrb_call_ctx_t *ctx) {
+    if (ctx->dl->timed_out) {
+        rb_raise(modrb_eTimeout,
+                 "%s of %ds exceeded (the app rescued ModRb::Timeout)",
+                 ctx->dl->idle ? "RubyIdleTimeout" : "RubyTimeout",
+                 ctx->dl->secs);
+    }
+}
+
+/*
+ * each's block: one chunk of the body into the channel (step 5a). The bytes
+ * are copied into a malloc'd chunk, so the app may reuse its String. Before
+ * the commit the chunk is only queued, and the response starts once
+ * MODRB_COMMIT_BYTES are queued. After it, the worker first waits for room
+ * (without the GVL, the deadline stopped: a slow client is httpd's Timeout's
+ * business), and each chunk moves the idle deadline on. If the client is
+ * gone, the chunk raises IOError into the app, which ends its each; close
+ * still runs.
+ */
+static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
+    modrb_req_t *req = ctx->req;
+    VALUE s = rb_obj_as_string(chunk);
+    long len = RSTRING_LEN(s);
+    modrb_chunk_t *c;
+
+    modrb_raise_if_timed_out(ctx);
+
+    if (len == 0) {
+        return Qnil;
+    }
+
+    if (ctx->committed) {
+        while (!modrb_chan_has_room(req, (apr_size_t)len)) {
+            apr_atomic_set64(&ctx->dl->at, 0);
+            rb_thread_call_without_gvl(modrb_chan_wait_room, req,
+                                       modrb_chan_unblock, req);
+        }
+    }
+
+    c = modrb_chunk_new(RSTRING_PTR(s), (apr_size_t)len);
+    RB_GC_GUARD(s);
+
+    if (c == NULL) {
+        rb_memerror();
+    }
+
+    if (modrb_chan_put(req, c) == MODRB_PUT_GONE) {
+        ctx->client_gone = 1;
+        rb_raise(rb_eIOError, "client went away after %lld body bytes",
+                 (long long)ctx->sent);
+    }
+
+    ctx->sent += len;
+
+    if (ctx->committed) {
+        if (ctx->idle_secs > 0) {
+            apr_atomic_set64(&ctx->dl->at,
+                             (apr_uint64_t)(apr_time_now() +
+                                            apr_time_from_sec(ctx->idle_secs)));
+        }
+    } else if (ctx->sent >= MODRB_COMMIT_BYTES) {
+        modrb_commit(ctx, 0);
+    }
+
+    return Qnil;
+}
+
+/*
+ * The app's call and its response: status, headers, each. From the moment
+ * the app has returned a body, ctx->body holds it, so modrb_close_body
+ * closes it whatever happens next (finding 26). The status reaches the
+ * handler only through the commit: a failure before it must not leave the
+ * app's status behind (a 302 with the app's Location, a 204).
  */
 static VALUE modrb_run_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
-    VALUE triple, headers, out;
+    VALUE triple, headers;
     int status;
 
     triple = rb_funcall(ctx->app, rb_intern("call"), 1, ctx->env);
@@ -334,24 +434,28 @@ static VALUE modrb_run_app(VALUE arg) {
         rb_raise(rb_eTypeError, "Rack headers must be a Hash");
     }
 
+    /* Before the commit: the handler is waiting and doesn't touch r. */
     rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
 
-    out = rb_str_new_cstr("");
-    rb_block_call(ctx->body, rb_intern("each"), 0, NULL, modrb_body_chunk, out);
-
     ctx->status = status;
-    ctx->out = out;
+
+    rb_block_call(ctx->body, rb_intern("each"), 0, NULL, modrb_body_chunk,
+                  (VALUE)ctx);
+
+    modrb_raise_if_timed_out(ctx);
+
+    if (ctx->committed) {
+        modrb_chan_end(ctx->req);
+    } else {
+        modrb_commit(ctx, 1);
+    }
 
     RB_GC_GUARD(triple);
 
-    return out;
+    return Qtrue;
 }
 
-static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
-    return modrb_run_app(ctxv);
-}
-
-/* The body's close, with no time limit (outside the Timeout, as Puma). */
+/* The body's close, with no time limit (outside the deadline, as Puma). */
 static VALUE modrb_close_call(VALUE body) {
     return rb_funcall(body, rb_intern("close"), 0);
 }
@@ -359,7 +463,7 @@ static VALUE modrb_close_call(VALUE body) {
 /*
  * rb_ensure's ensure function: Rack requires close on every path (SPEC.rdoc
  * "close must always be called"), so it runs after a raise in the app, the
- * status, the headers or each, after a Timeout, and while a kill unwinds.
+ * status, the headers or each, after a timeout, and while a kill unwinds.
  * rb_ec_ensure (eval.c:1160-1167) saves errinfo and the tag state before
  * calling this and restores both after, so the exception in flight survives.
  *
@@ -395,25 +499,32 @@ static VALUE modrb_close_body(VALUE arg) {
     return Qnil;
 }
 
-/* The app's call and its response under the request's budget. */
-static VALUE modrb_run_timed(VALUE arg) {
+/* rb_ensure's ensure function: the deadline ends before close, on every
+ * path (see modrb_deadline_disarm). */
+static VALUE modrb_disarm(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
-    VALUE args[1];
 
-    if (ctx->budget <= 0) {
-        return modrb_run_app(arg);
-    }
+    modrb_deadline_disarm(ctx->vm, ctx->dl);
 
-    args[0] = DBL2NUM(ctx->left);
-
-    return rb_block_call(rb_const_get(rb_cObject, rb_intern("Timeout")),
-                         rb_intern("timeout"), 1, args, modrb_call_block, arg);
+    return Qnil;
 }
 
+/* call, status, headers and each under the deadline. */
+static VALUE modrb_run_armed(VALUE arg) {
+    return rb_ensure(modrb_run_app, arg, modrb_disarm, arg);
+}
+
+/*
+ * One request. Returns Qtrue once the body has ended (the response may
+ * still be on its way to the client); raises on any failure. Whether a
+ * failure is a clean 500 or a truncated response depends on ctx->committed,
+ * which the worker reads afterwards.
+ */
 VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
     VALUE env = rb_hash_new();
+    int secs;
 
     modrb_env_set(env, "REQUEST_METHOD", r->method);
     modrb_env_path(env, r);
@@ -427,9 +538,9 @@ VALUE modrb_call_app(VALUE arg) {
 
     modrb_env_headers(env, r);
 
-    rb_hash_aset(
-        env, rb_str_new_cstr("rack.errors"),
-        TypedData_Wrap_Struct(modrb_errors_class, &modrb_errors_type, r));
+    rb_hash_aset(env, rb_str_new_cstr("rack.errors"),
+                 TypedData_Wrap_Struct(modrb_errors_class, &modrb_errors_type,
+                                       ctx->req));
     rb_hash_aset(env, rb_str_new_cstr("rack.input"),
                  rb_funcall(rb_const_get(rb_cObject, rb_intern("StringIO")),
                             rb_intern("new"), 1,
@@ -440,38 +551,42 @@ VALUE modrb_call_app(VALUE arg) {
         modrb_dir_cfg_t *dcfg =
             ap_get_module_config(r->per_dir_config, &rb_module);
 
-        int secs = (dcfg != NULL && dcfg->timeout >= 0) ? dcfg->timeout
-                                                        : MODRB_TIMEOUT_DEFAULT;
-
         double spent = (double)(apr_time_now() - ctx->req->queued) /
                        (double)APR_USEC_PER_SEC;
-        double left = (double)secs - spent;
 
-        if (secs > 0 && left < -0.0) {
+        secs = (dcfg != NULL && dcfg->timeout >= 0) ? dcfg->timeout
+                                                    : MODRB_TIMEOUT_DEFAULT;
+
+        if (secs > 0 && (double)secs - spent < -0.0) {
             ctx->req->status = HTTP_SERVICE_UNAVAILABLE;
             rb_raise(rb_eRuntimeError,
                      "request budget of %ds exhausted after %.1fs queued", secs,
                      spent);
         }
 
-        ctx->budget = secs;
-        ctx->left = left;
+        /* RubyIdleTimeout, or RubyTimeout's value when unset. */
+        ctx->idle_secs = (dcfg != NULL && dcfg->idle_timeout >= 0)
+                             ? dcfg->idle_timeout
+                             : secs;
     }
 
     /* ctx lives in modrb_worker_loop's frame on this worker's machine stack,
      * which the GC scans conservatively (vm.c:3724-3729 for other threads,
-     * gc.c mark_current_machine_context for this one), so env, body and out
-     * stay alive through close. */
+     * gc.c mark_current_machine_context for this one), so env and body stay
+     * alive through close. */
     ctx->env = env;
     ctx->body = Qundef;
-    ctx->out = Qnil;
     ctx->status = 0;
+    ctx->committed = 0;
+    ctx->client_gone = 0;
+    ctx->sent = 0;
 
-    rb_ensure(modrb_run_timed, (VALUE)ctx, modrb_close_body, (VALUE)ctx);
+    /* RubyTimeout counts from arrival to the commit. */
+    modrb_deadline_set(
+        ctx->vm, ctx->dl,
+        secs > 0 ? ctx->req->queued + apr_time_from_sec(secs) : 0, 0, secs);
 
-    /* Only now, with call, status, headers, each and close done: on any
-     * failure the handler answers 500 and the app's status is never used. */
-    ctx->req->status = ctx->status;
+    rb_ensure(modrb_run_armed, (VALUE)ctx, modrb_close_body, (VALUE)ctx);
 
-    return ctx->out;
+    return Qtrue;
 }

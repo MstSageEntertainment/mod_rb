@@ -6,7 +6,8 @@
 #include <windows.h> /* MultiByteToWideChar, SecureZeroMemory */
 #endif
 #include <errno.h>  /* EILSEQ, errno */
-#include <stdlib.h> /* _wputenv_s, setenv */
+#include <stddef.h> /* offsetof */
+#include <stdlib.h> /* _wputenv_s, setenv, free */
 #include <string.h> /* strstr, strpbrk */
 
 /*
@@ -19,6 +20,7 @@ static void *modrb_create_dir_cfg(apr_pool_t *p, char *dir) {
     modrb_dir_cfg_t *cfg = apr_pcalloc(p, sizeof(*cfg));
     cfg->enabled = -1;
     cfg->timeout = -1;
+    cfg->idle_timeout = -1;
 
     return cfg;
 }
@@ -31,6 +33,8 @@ static void *modrb_merge_dir_cfg(apr_pool_t *p, void *basev, void *addv) {
     merged->mount = add->mount != NULL ? add->mount : base->mount;
     merged->enabled = add->enabled != -1 ? add->enabled : base->enabled;
     merged->timeout = add->timeout >= 0 ? add->timeout : base->timeout;
+    merged->idle_timeout =
+        add->idle_timeout >= 0 ? add->idle_timeout : base->idle_timeout;
 
     return merged;
 }
@@ -145,6 +149,24 @@ static const char *modrb_set_timeout(cmd_parms *cmd, void *dcfg,
     }
 
     cfg->timeout = (int)n;
+
+    return NULL;
+}
+
+/* RubyIdleTimeout: once the response has started, the longest the app may
+ * go without producing more of the body. Unset: RubyTimeout's value. */
+static const char *modrb_set_idle_timeout(cmd_parms *cmd, void *dcfg,
+                                          const char *arg) {
+    modrb_dir_cfg_t *cfg = dcfg;
+    char *end;
+    long n = strtol(arg, &end, 10);
+
+    if (*end != '\0' || n < 0 || n > 86400) {
+        return "RubyIdleTimeout: expected a whole number of seconds, 0 to "
+               "disable";
+    }
+
+    cfg->idle_timeout = (int)n;
 
     return NULL;
 }
@@ -360,7 +382,11 @@ static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
     AP_INIT_TAKE1("RubyTimeout", modrb_set_timeout, NULL, ACCESS_CONF,
-                  "Seconds to allow the application per request, 0 to disable"),
+                  "Seconds from a request's arrival to the start of its "
+                  "response, 0 to disable"),
+    AP_INIT_TAKE1("RubyIdleTimeout", modrb_set_idle_timeout, NULL, ACCESS_CONF,
+                  "Seconds the application may go without producing more of "
+                  "a started response (default RubyTimeout), 0 to disable"),
     AP_INIT_TAKE1("RubyApp", modrb_set_app, NULL, RSRC_CONF,
                   "Path to a Ruby file that evaluates to a Rack application"),
     AP_INIT_TAKE1("RubyThreads", modrb_set_threads, NULL, RSRC_CONF,
@@ -669,6 +695,137 @@ static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {
     return OK;
 }
 
+/* A heap bucket's free function: data is a chunk's data[] (modrb_chunk_t),
+ * handed over without a copy. */
+static void modrb_chunk_bucket_free(void *data) {
+    free((char *)data - offsetof(modrb_chunk_t, data));
+}
+
+/*
+ * After the commit: send the body as the worker queues it (step 5a). Each
+ * pass takes everything queued, which frees the channel for the worker, and
+ * passes it on with a FLUSH, so the client gets data as the app produces it;
+ * with the body's end it passes EOS instead. A response whose whole body was
+ * queued before the commit (an ordinary page) goes down in one brigade with
+ * EOS, so httpd still computes Content-Length; otherwise HTTP/1.1 gets
+ * chunked encoding.
+ *
+ * A failure after the commit (the app raised, the idle timeout, a kill)
+ * ends the body with an error bucket of 502 and EOS: httpd's own signal for
+ * a response broken after its headers went out, as mod_proxy uses it. The
+ * chunk filter then leaves out the last chunk and the connection is closed
+ * (chunk_filter.c:76-85, :165-180; http_filters.c:1908-1911), and HTTP/2
+ * resets the stream, so the client can tell the body is incomplete. The
+ * access log keeps the app's status.
+ *
+ * If sending fails (the client went away, or httpd's Timeout ran out on a
+ * slow client), the rest is dropped and client_gone makes the app's next
+ * chunk raise IOError in the worker. Either way the handler can return:
+ * after the commit the worker never touches r.
+ */
+static int modrb_send_body(request_rec *r, modrb_req_t *req) {
+    conn_rec *c = r->connection;
+    apr_bucket_brigade *bb = apr_brigade_create(r->pool, c->bucket_alloc);
+    apr_off_t sent = 0;
+
+    for (;;) {
+        modrb_chunk_t *list;
+        int eof;
+        int broken;
+        apr_status_t rv;
+
+        apr_thread_mutex_lock(req->mutex);
+
+        /* The worker signals every chunk and the end; the tick is only a
+         * safety net. */
+        while (req->head == NULL && !req->eof && !req->broken && !req->done) {
+            apr_thread_cond_timedwait(req->cond, req->mutex, MODRB_WAIT_TICK);
+        }
+
+        list = req->head;
+        req->head = NULL;
+        req->tail = NULL;
+        req->queued_bytes = 0;
+        eof = req->eof;
+        /* done without eof is a worker that ended without saying how:
+         * treat it as broken. */
+        broken = req->broken || (req->done && !req->eof);
+        apr_thread_cond_broadcast(req->space_cond);
+        apr_thread_mutex_unlock(req->mutex);
+
+        while (list != NULL) {
+            modrb_chunk_t *next = list->next;
+
+            sent += (apr_off_t)list->len;
+            APR_BRIGADE_INSERT_TAIL(
+                bb, apr_bucket_heap_create(list->data, list->len,
+                                           modrb_chunk_bucket_free,
+                                           c->bucket_alloc));
+            list = next;
+        }
+
+        if (broken) {
+            /* The data goes out on its own first: an error bucket in the
+             * brigade that sends the headers makes the header filter drop
+             * the brigade and answer with an error page instead
+             * (http_filters.c:1513-1518), which would make the outcome depend
+             * on how fast the worker failed. */
+            if (!APR_BRIGADE_EMPTY(bb)) {
+                APR_BRIGADE_INSERT_TAIL(
+                    bb, apr_bucket_flush_create(c->bucket_alloc));
+                ap_pass_brigade(r->output_filters, bb);
+                apr_brigade_cleanup(bb);
+            }
+            APR_BRIGADE_INSERT_TAIL(
+                bb, ap_bucket_error_create(HTTP_BAD_GATEWAY, NULL, r->pool,
+                                           c->bucket_alloc));
+            APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
+        } else if (eof) {
+            APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
+        } else {
+            APR_BRIGADE_INSERT_TAIL(bb,
+                                    apr_bucket_flush_create(c->bucket_alloc));
+        }
+
+        rv = ap_pass_brigade(r->output_filters, bb);
+        apr_brigade_cleanup(bb);
+
+        if (broken) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "mod_rb: response truncated after %" APR_OFF_T_FMT
+                          " body bytes: the app failed after it started "
+                          "(see the worker's line)",
+                          sent);
+            return OK;
+        }
+
+        if (rv != APR_SUCCESS || c->aborted) {
+            if (!eof) {
+                apr_thread_mutex_lock(req->mutex);
+                req->client_gone = 1;
+                list = req->head;
+                req->head = NULL;
+                req->tail = NULL;
+                req->queued_bytes = 0;
+                apr_thread_cond_broadcast(req->space_cond);
+                apr_thread_mutex_unlock(req->mutex);
+                modrb_chan_free(list);
+            }
+
+            ap_log_rerror(
+                APLOG_MARK, APLOG_INFO, rv, r,
+                "mod_rb: sending the response failed after %" APR_OFF_T_FMT
+                " body bytes (client gone or too slow)",
+                sent);
+            return OK;
+        }
+
+        if (eof) {
+            return OK;
+        }
+    }
+}
+
 static int modrb_handler(request_rec *r) {
     modrb_req_t *req;
     apr_status_t rv;
@@ -676,10 +833,8 @@ static int modrb_handler(request_rec *r) {
     apr_time_t deadline = 0;
     int secs;
     int done;
-    int failed = 0;
+    int committed;
     int status = 0;
-    const char *result = NULL;
-    apr_size_t len = 0;
 
     modrb_dir_cfg_t *dcfg = ap_get_module_config(r->per_dir_config, &rb_module);
     if (dcfg == NULL || dcfg->enabled != 1) {
@@ -728,12 +883,13 @@ static int modrb_handler(request_rec *r) {
     /*
      * Wait in ticks. While no worker has claimed the request, give up once
      * the budget is spent, no worker is alive, or the VM is stopping. Once
-     * claimed, the worker owns r, so wait for done; with no budget left the
-     * tick is the full second, never zero.
+     * claimed, the worker owns r, so wait for the commit (or done, on a
+     * failure before it); with no budget left the tick is the full second,
+     * never zero. The worker's budget (RubyTimeout) runs to the commit.
      */
     apr_thread_mutex_lock(req->mutex);
 
-    while (!req->done) {
+    while (!req->done && !req->committed) {
         apr_interval_time_t wait = MODRB_WAIT_TICK;
 
         if (!req->claimed) {
@@ -755,15 +911,25 @@ static int modrb_handler(request_rec *r) {
         apr_thread_cond_timedwait(req->cond, req->mutex, wait);
     }
 
-    done = req->done;
+    committed = req->committed;
+    done = req->done || committed;
     if (done) {
-        failed = req->failed;
         status = req->status;
-        result = req->result;
-        len = req->len;
     }
 
     apr_thread_mutex_unlock(req->mutex);
+
+    if (committed) {
+        /* Status and headers are final and r is the handler's again. */
+        int rc;
+
+        r->status = status;
+        rc = modrb_send_body(r, req);
+        modrb_req_release(req);
+
+        return rc;
+    }
+
     modrb_req_release(req);
 
     if (!done) {
@@ -777,15 +943,10 @@ static int modrb_handler(request_rec *r) {
         return HTTP_SERVICE_UNAVAILABLE;
     }
 
-    if (failed) {
-        return status != 0 ? status : HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    r->status = status;
-
-    ap_rwrite(result, (int)len, r);
-
-    return OK;
+    /* Done without a commit is always a failure: the status set with done
+     * (503 when the request was drained or couldn't be requeued, or its
+     * budget was spent before the call), or 0 for 500. */
+    return status != 0 ? status : HTTP_INTERNAL_SERVER_ERROR;
 }
 
 static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,

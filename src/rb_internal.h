@@ -27,23 +27,53 @@
 
 #include "mod_rb.h"
 
+/*
+ * A worker's request deadline (step 5a), in place of Timeout.timeout: before
+ * the commit it is arrival + RubyTimeout, after it now + RubyIdleTimeout,
+ * moved on by every chunk (and stopped while the worker waits for a slow
+ * client, which httpd's Timeout bounds). The supervisor (VM thread) waits
+ * for the earliest deadline and raises ModRb::Timeout into a worker whose
+ * deadline has passed.
+ *
+ * The raise and the end of the request are ordered by a Ruby Mutex
+ * (modrb_deadline_mutex): the supervisor raises only while armed is set,
+ * holding the mutex, and the worker clears armed holding it, then checks for
+ * interrupts. A raise that got in before that is delivered there, inside the
+ * request; none can come after it, so it never lands in the next request.
+ * at is read without the GVL (the supervisor's wait), hence atomic; the rest
+ * is touched with the GVL held.
+ */
+typedef struct {
+    volatile apr_uint64_t at; /* apr_time_t; 0: no deadline now */
+    int armed;                /* a raise is allowed */
+    int timed_out;            /* the supervisor raised for this request */
+    int idle;                 /* 0: RubyTimeout's phase, 1: RubyIdleTimeout's */
+    int secs;                 /* that phase's seconds, for the message */
+} modrb_deadline_t;
+
 /* One request's call into the app (a worker thread, GVL held). */
 typedef struct {
     modrb_vm_t *vm;
     modrb_req_t *req;
+    modrb_deadline_t *dl;
     VALUE app;
     VALUE env;
     VALUE body;      /* Qundef until the app has returned a body */
-    VALUE out;       /* the buffered response body, on success */
     VALUE close_err; /* close's error while another was in flight, or Qnil */
-    int status;      /* the app's status, once the response is complete */
-    int budget;      /* RubyTimeout in seconds; 0 = none */
-    double left;     /* seconds of the budget left at the call */
+    int status;      /* the app's status, once validated */
+    int idle_secs;   /* RubyIdleTimeout in seconds; 0 = none */
+    int committed;   /* the response has started (modrb_chan_commit) */
+    int client_gone; /* a chunk found the client gone (IOError raised) */
+    apr_off_t sent;  /* body bytes handed to the channel */
 } modrb_call_ctx_t;
 
 /* rb_vm.c */
+extern VALUE modrb_eTimeout; /* ModRb::Timeout < Timeout::Error */
 void modrb_log_exception(server_rec *s, const char *what);
 VALUE modrb_protect(VALUE (*func)(VALUE), VALUE arg, int *state);
+void modrb_deadline_set(modrb_vm_t *vm, modrb_deadline_t *dl, apr_time_t at,
+                        int idle, int secs);
+void modrb_deadline_disarm(modrb_vm_t *vm, modrb_deadline_t *dl);
 
 /* rb_rack.c */
 VALUE modrb_call_app(VALUE arg);

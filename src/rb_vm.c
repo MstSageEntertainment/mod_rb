@@ -235,6 +235,110 @@ void modrb_log_exception(server_rec *s, const char *what) {
 }
 
 /*
+ * Request deadlines (step 5a; modrb_deadline_t in rb_internal.h). Both are
+ * created in modrb_require_libs, on the VM thread, after the app's load.
+ */
+VALUE modrb_eTimeout;
+static VALUE modrb_deadline_mutex;
+
+/*
+ * Set a worker's deadline (worker thread, GVL held). The RubyTimeout phase
+ * (idle 0) arms it for a new request; the RubyIdleTimeout phase only moves
+ * an armed one, so a request whose timeout already fired is never armed
+ * again. at 0: no deadline now. If at is earlier than the supervisor's
+ * planned wake-up, the supervisor is woken to wait for it instead; its wait
+ * reads every worker's at under sup_mutex, so storing at before taking it
+ * means no deadline is missed.
+ */
+void modrb_deadline_set(modrb_vm_t *vm, modrb_deadline_t *dl, apr_time_t at,
+                        int idle, int secs) {
+    if (idle && !dl->armed) {
+        return;
+    }
+
+    if (!idle) {
+        dl->armed = 1;
+        dl->timed_out = 0;
+    }
+
+    dl->idle = idle;
+    dl->secs = secs;
+    apr_atomic_set64(&dl->at, (apr_uint64_t)at);
+
+    if (at != 0) {
+        apr_thread_mutex_lock(vm->sup_mutex);
+
+        if (vm->sup_wake_at == 0 || at < vm->sup_wake_at) {
+            apr_thread_cond_signal(vm->sup_cond);
+        }
+
+        apr_thread_mutex_unlock(vm->sup_mutex);
+    }
+}
+
+static VALUE modrb_disarm_locked(VALUE arg) {
+    modrb_deadline_t *dl = (modrb_deadline_t *)arg;
+
+    dl->armed = 0;
+    apr_atomic_set64(&dl->at, 0);
+
+    return Qnil;
+}
+
+static VALUE modrb_disarm_body(VALUE arg) {
+    return rb_mutex_synchronize(modrb_deadline_mutex, modrb_disarm_locked, arg);
+}
+
+static VALUE modrb_check_ints_body(VALUE unused) {
+    rb_thread_check_ints();
+
+    return Qnil;
+}
+
+/* An exception delivered while disarming: the timeout that raced the end of
+ * the request is expected and dropped; anything else is logged. */
+static void modrb_disarm_absorb(modrb_vm_t *vm, modrb_deadline_t *dl) {
+    if (dl->timed_out && rb_obj_is_kind_of(rb_errinfo(), modrb_eTimeout)) {
+        rb_set_errinfo(Qnil);
+    } else {
+        modrb_log_exception(vm->s, "ignored an exception raised into a "
+                                   "worker as its request ended");
+    }
+}
+
+/*
+ * End the request's deadline (worker thread, GVL held; the ensure function
+ * of call + each, so it runs on every path, before close). armed is cleared
+ * holding modrb_deadline_mutex, which the supervisor holds while it decides
+ * and raises; so a raise has either got in before (it is pending, and the
+ * interrupt check below delivers it here, inside the request) or sees armed
+ * clear and does nothing. Taking the mutex is itself an interrupt point, so
+ * each pass that ends in an exception has consumed one and is retried. A
+ * kill is re-thrown by modrb_protect and ends the thread.
+ */
+void modrb_deadline_disarm(modrb_vm_t *vm, modrb_deadline_t *dl) {
+    int state;
+
+    do {
+        state = 0;
+        modrb_protect(modrb_disarm_body, (VALUE)dl, &state);
+
+        if (state != 0) {
+            modrb_disarm_absorb(vm, dl);
+        }
+    } while (state != 0);
+
+    do {
+        state = 0;
+        modrb_protect(modrb_check_ints_body, Qnil, &state);
+
+        if (state != 0) {
+            modrb_disarm_absorb(vm, dl);
+        }
+    } while (state != 0);
+}
+
+/*
  * config.ru mode, step 1: which Gemfile, before anything is required.
  * BUNDLE_GEMFILE wins when set (RubyEnv/RubyPassEnv, or httpd's environment).
  * Otherwise Bundler's own names and order (gems.rb, then Gemfile; bundler
@@ -340,8 +444,9 @@ static VALUE modrb_load_app(VALUE arg) {
 
 /*
  * The libraries the request path needs: StringIO for rack.input, Timeout for
- * RubyTimeout (rb_rack.c). Required only after the app has loaded, so they
- * resolve inside the app's bundle (finding 21): a Ruby-file app runs
+ * ModRb::Timeout's superclass (the deadlines, step 5a). Required only after
+ * the app has loaded, so they resolve inside the app's bundle (finding 21):
+ * a Ruby-file app runs
  * bundler/setup inside its own load, and requiring them earlier activated
  * the newest installed versions, which a Gemfile.lock pinning others then
  * refused ("You have already activated timeout 0.6.1 ..."). When the bundle
@@ -360,6 +465,15 @@ static VALUE modrb_require_libs(VALUE unused) {
     for (i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
         rb_funcall(rb_cObject, id_require, 1, rb_str_new_cstr(libs[i]));
     }
+
+    /* The deadline's exception, a Timeout::Error so that code written for
+     * Timeout.timeout recognises it, and the mutex that orders its raise
+     * against the end of a request (step 5a). Registered before assigned. */
+    rb_gc_register_address(&modrb_eTimeout);
+    modrb_eTimeout = rb_define_class_under(rb_define_module("ModRb"), "Timeout",
+                                           rb_path2class("Timeout::Error"));
+    rb_gc_register_address(&modrb_deadline_mutex);
+    modrb_deadline_mutex = rb_mutex_new();
 
     return Qnil;
 }
@@ -382,6 +496,7 @@ typedef struct modrb_worker {
     int pop_rc;
     modrb_req_t *current;    /* popped and not yet released */
     const char *exit_reason; /* set before a normal return from the loop */
+    modrb_deadline_t dl;     /* the current request's deadline (step 5a) */
 } modrb_worker_t;
 
 /*
@@ -456,8 +571,13 @@ static VALUE modrb_worker_exit(VALUE arg) {
     modrb_vm_t *vm = w->vm;
     modrb_req_t *req = w->current;
     int killed_in_request = 0;
+    int truncated = 0;
 
     w->current = NULL;
+    /* No raise into this slot from now on (C only: the supervisor reads
+     * these with the GVL, which this thread holds). */
+    w->dl.armed = 0;
+    apr_atomic_set64(&w->dl.at, 0);
 
     if (req != NULL) {
         int requeue = 0;
@@ -467,9 +587,14 @@ static VALUE modrb_worker_exit(VALUE arg) {
         if (!req->done && !req->abandoned) {
             if (req->claimed) {
                 /* Only a kill re-thrown by modrb_protect leaves this way
-                 * with a claimed, unfinished request. */
-                req->failed = 1;
-                req->status = HTTP_INTERNAL_SERVER_ERROR;
+                 * with a claimed, unfinished request: a 500, or, once the
+                 * response has started, a truncated one (step 5a). */
+                if (!req->committed) {
+                    req->status = HTTP_INTERNAL_SERVER_ERROR;
+                } else if (!req->eof) {
+                    req->broken = 1;
+                    truncated = 1;
+                }
                 req->done = 1;
                 apr_thread_cond_broadcast(req->cond);
                 killed_in_request = 1;
@@ -491,7 +616,6 @@ static VALUE modrb_worker_exit(VALUE arg) {
                 apr_thread_mutex_lock(req->mutex);
 
                 if (!req->done && !req->abandoned) {
-                    req->failed = 1;
                     req->status = HTTP_SERVICE_UNAVAILABLE;
                     req->done = 1;
                     apr_thread_cond_broadcast(req->cond);
@@ -506,9 +630,11 @@ static VALUE modrb_worker_exit(VALUE arg) {
 
     if (killed_in_request) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                     "mod_rb: worker %d was killed during a request "
-                     "(answered 500); replacing it",
-                     w->index);
+                     "mod_rb: worker %d was killed during a request (%s); "
+                     "replacing it",
+                     w->index,
+                     truncated ? "its started response was truncated"
+                               : "answered 500");
     } else if (w->exit_reason != NULL) {
         ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
                      "mod_rb: worker %d exited: %s", w->index,
@@ -702,19 +828,41 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
         ctx.vm = vm;
         ctx.req = req;
+        ctx.dl = &w->dl;
         ctx.app = modrb_app;
         ctx.close_err = Qnil;
+        ctx.committed = 0;
+        ctx.client_gone = 0;
+        ctx.sent = 0;
 
         /* A kill during the request is re-thrown by modrb_protect before
          * the request is completed: the exit handler answers it with 500
-         * and releases it, and the supervisor replaces this thread. */
+         * (or truncates a started response) and releases it, and the
+         * supervisor replaces this thread. */
         v = modrb_protect(modrb_call_app, (VALUE)&ctx, &state);
 
         /* Logged before locking: req->mutex is never held across Ruby. */
-        failed = state != 0 || !RB_TYPE_P(v, T_STRING);
+        failed = state != 0 || v != Qtrue;
 
         if (failed) {
-            modrb_log_exception(vm->s, "handling request");
+            if (ctx.client_gone) {
+                /* The client's doing, not the app's: info, no trace. */
+                ap_log_error(APLOG_MARK, APLOG_INFO, 0, vm->s,
+                             "mod_rb: client went away after %" APR_OFF_T_FMT
+                             " body bytes (%s); the body was closed",
+                             ctx.sent, req->what);
+                rb_set_errinfo(Qnil);
+            } else if (ctx.committed) {
+                char what[320];
+
+                apr_snprintf(what, sizeof(what),
+                             "streaming aborted after %" APR_OFF_T_FMT
+                             " body bytes (%s)",
+                             ctx.sent, req->what);
+                modrb_log_exception(vm->s, what);
+            } else {
+                modrb_log_exception(vm->s, "handling request");
+            }
         }
 
         /* close raised while that exception was in flight: logged after it
@@ -727,13 +875,12 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
         apr_thread_mutex_lock(req->mutex);
 
-        if (failed) {
-            req->failed = 1;
-        } else {
-            req->len = RSTRING_LEN(v);
-            req->result = apr_pstrmemdup(req->pool, RSTRING_PTR(v), req->len);
-            /* A volatile read, not a Ruby call: fine under req->mutex. */
-            RB_GC_GUARD(v);
+        /* On success the body has ended (eof) and the handler is sending
+         * or has sent it. A failure before the commit is done without a
+         * commit: a clean 500 (or the 503 already in req->status); after
+         * it, the handler truncates. */
+        if (failed && req->committed && !req->eof) {
+            req->broken = 1;
         }
 
         req->done = 1;
@@ -760,6 +907,8 @@ typedef struct {
     apr_time_t deadline; /* 0: wait for an exit only (nothing pending) */
     modrb_worker_t **batch;
     int n;
+    modrb_worker_t *workers; /* every slot, for the request deadlines */
+    int n_workers;
 } modrb_sup_wait_t;
 
 /*
@@ -783,8 +932,14 @@ typedef struct {
 
 /*
  * The supervisor's wait, without the GVL; holds vm->sup_mutex only. Returns
- * when a worker has exited, when kicked (modrb_sup_unblock), or at the
- * deadline, with the exited workers moved into sw->batch.
+ * when a worker has exited, when kicked (modrb_sup_unblock), at the
+ * deadline, or when a worker's request deadline passes (step 5a), with the
+ * exited workers moved into sw->batch.
+ *
+ * Every pass reads each worker's request deadline (atomic) and waits for
+ * the earliest, publishing it in vm->sup_wake_at; a worker that sets an
+ * earlier one signals sup_cond (modrb_deadline_set), and the next pass sees
+ * it. A deadline moved later only costs one early pass.
  */
 static void *modrb_sup_wait(void *data) {
     modrb_sup_wait_t *sw = data;
@@ -794,19 +949,35 @@ static void *modrb_sup_wait(void *data) {
     apr_thread_mutex_lock(vm->sup_mutex);
 
     while (vm->n_exited == 0 && !vm->sup_kick) {
-        if (sw->deadline != 0) {
+        apr_time_t wake = sw->deadline;
+
+        for (i = 0; i < sw->n_workers; i++) {
+            apr_time_t at =
+                (apr_time_t)apr_atomic_read64(&sw->workers[i].dl.at);
+
+            if (at != 0 && (wake == 0 || at < wake)) {
+                wake = at;
+            }
+        }
+
+        vm->sup_wake_at = wake;
+
+        if (wake != 0) {
             apr_time_t now = apr_time_now();
 
-            if (now >= sw->deadline) {
+            if (now >= wake) {
                 break;
             }
 
-            apr_thread_cond_timedwait(vm->sup_cond, vm->sup_mutex,
-                                      sw->deadline - now);
+            apr_thread_cond_timedwait(vm->sup_cond, vm->sup_mutex, wake - now);
         } else {
             apr_thread_cond_wait(vm->sup_cond, vm->sup_mutex);
         }
     }
+
+    /* Awake: any deadline a worker sets now signals, and the next wait
+     * reads them all anyway. */
+    vm->sup_wake_at = 0;
 
     for (i = 0; i < vm->n_exited; i++) {
         sw->batch[i] = vm->exited[i];
@@ -893,6 +1064,84 @@ static VALUE modrb_sup_wait_body(VALUE arg) {
                                sup->sw.vm);
 
     return Qnil;
+}
+
+static void modrb_absorb(modrb_vm_t *vm, const char *what, int log);
+
+typedef struct {
+    modrb_worker_t *w;
+    VALUE list;
+} modrb_raise_arg_t;
+
+/*
+ * Holding modrb_deadline_mutex: raise ModRb::Timeout into the worker if its
+ * deadline has passed and it is still armed. Disarmed first, so it is
+ * raised once per request; at is cleared either way, so a passed deadline
+ * the supervisor can't act on doesn't wake it again and again.
+ */
+static VALUE modrb_deadline_raise_locked(VALUE arg) {
+    modrb_raise_arg_t *a = (modrb_raise_arg_t *)arg;
+    modrb_deadline_t *dl = &a->w->dl;
+    apr_time_t at = (apr_time_t)apr_atomic_read64(&dl->at);
+    VALUE exc;
+
+    if (at == 0 || at > apr_time_now()) {
+        return Qnil;
+    }
+
+    apr_atomic_set64(&dl->at, 0);
+
+    if (!dl->armed) {
+        return Qnil;
+    }
+
+    exc = rb_exc_new_str(
+        modrb_eTimeout,
+        rb_sprintf("%s of %ds exceeded",
+                   dl->idle ? "RubyIdleTimeout" : "RubyTimeout", dl->secs));
+    dl->armed = 0;
+    dl->timed_out = 1;
+
+    rb_funcall(rb_ary_entry(a->list, a->w->index), rb_intern("raise"), 1, exc);
+
+    return Qnil;
+}
+
+static VALUE modrb_deadline_raise_body(VALUE arg) {
+    return rb_mutex_synchronize(modrb_deadline_mutex,
+                                modrb_deadline_raise_locked, arg);
+}
+
+/*
+ * After each wait (VM thread, GVL held): every worker whose request deadline
+ * has passed gets ModRb::Timeout raised into it, as Timeout.timeout's own
+ * thread would. Under a bare rb_protect: this is the VM thread.
+ */
+static void modrb_deadlines_enforce(modrb_vm_t *vm, modrb_sup_wait_t *sw,
+                                    VALUE list) {
+    apr_time_t now = apr_time_now();
+    int i;
+
+    for (i = 0; i < sw->n_workers; i++) {
+        apr_time_t at = (apr_time_t)apr_atomic_read64(&sw->workers[i].dl.at);
+        modrb_raise_arg_t a;
+        int state = 0;
+
+        if (at == 0 || at > now) {
+            continue;
+        }
+
+        a.w = &sw->workers[i];
+        a.list = list;
+        rb_protect(modrb_deadline_raise_body, (VALUE)&a, &state);
+
+        if (state) {
+            modrb_absorb(vm,
+                         "ignored an exception raised into the VM thread "
+                         "(while enforcing a request timeout)",
+                         1);
+        }
+    }
 }
 
 /*
@@ -1096,6 +1345,8 @@ static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
         }
 
         /* Runs whether or not the wait ended in an exception. */
+        modrb_deadlines_enforce(vm, &sup->sw, list);
+
         stopping = apr_atomic_read32(&vm->stopping) != 0;
 
         for (i = 0; i < sup->sw.n; i++) {
@@ -1248,6 +1499,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             sup.pending = apr_pcalloc(vm->pool, sizeof(*sup.pending) * n);
             sup.sw.vm = vm;
             sup.sw.batch = apr_pcalloc(vm->pool, sizeof(*sup.sw.batch) * n);
+            sup.sw.workers = workers;
+            sup.sw.n_workers = n;
 
             for (i = 0; i < n; i++) {
                 workers[i].vm = vm;

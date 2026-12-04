@@ -346,7 +346,8 @@ static void modrb_raise_if_timed_out(modrb_call_ctx_t *ctx) {
  * each's block: one chunk of the body into the channel (step 5a). The bytes
  * are copied into a malloc'd chunk, so the app may reuse its String. Before
  * the commit the chunk is only queued, and the response starts once
- * MODRB_COMMIT_BYTES are queued. After it, the worker first waits for room
+ * MODRB_COMMIT_BYTES are queued, or with the first chunk of a body that
+ * isn't finite (modrb_run_app). After it, the worker first waits for room
  * (without the GVL, the deadline stopped: a slow client is httpd's Timeout's
  * business), and each chunk moves the idle deadline on. If the client is
  * gone, the chunk raises IOError into the app, which ends its each; close
@@ -394,7 +395,7 @@ static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
                              (apr_uint64_t)(apr_time_now() +
                                             apr_time_from_sec(ctx->idle_secs)));
         }
-    } else if (ctx->sent >= MODRB_COMMIT_BYTES) {
+    } else if (!ctx->finite || ctx->sent >= MODRB_COMMIT_BYTES) {
         modrb_commit(ctx, 0);
     }
 
@@ -438,6 +439,18 @@ static VALUE modrb_run_app(VALUE arg) {
     rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
 
     ctx->status = status;
+
+    /*
+     * Rack 3's own signal (SPEC.rdoc:230, :246): a body that responds to
+     * to_ary is finite, and so is one that responds to to_path (a file:
+     * Rails' send_file, Rack::Files). Those keep all or nothing up to
+     * MODRB_COMMIT_BYTES. Any other body may be a stream (Rails' Live and
+     * Enumerator bodies, SSE): its first chunk commits, so small events
+     * reach the client as they are produced instead of waiting for 64 KB.
+     * Only respond_to?: to_ary itself would close the body (:246).
+     */
+    ctx->finite = rb_respond_to(ctx->body, rb_intern("to_ary")) ||
+                  rb_respond_to(ctx->body, rb_intern("to_path"));
 
     rb_block_call(ctx->body, rb_intern("each"), 0, NULL, modrb_body_chunk,
                   (VALUE)ctx);
@@ -577,6 +590,7 @@ VALUE modrb_call_app(VALUE arg) {
     ctx->env = env;
     ctx->body = Qundef;
     ctx->status = 0;
+    ctx->finite = 0;
     ctx->committed = 0;
     ctx->client_gone = 0;
     ctx->sent = 0;

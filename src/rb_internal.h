@@ -62,6 +62,7 @@ typedef struct {
     VALUE close_err; /* close's error while another was in flight, or Qnil */
     int status;      /* the app's status, once validated */
     int idle_secs;   /* RubyIdleTimeout in seconds; 0 = none */
+    int finite;      /* the body responds to to_ary or to_path */
     int committed;   /* the response has started (modrb_chan_commit) */
     int client_gone; /* a chunk found the client gone (IOError raised) */
     apr_off_t sent;  /* body bytes handed to the channel */

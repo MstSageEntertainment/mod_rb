@@ -33,10 +33,17 @@ typedef struct {
     modrb_req_t *req;
     VALUE app;
     VALUE env;
+    VALUE body;      /* Qundef until the app has returned a body */
+    VALUE out;       /* the buffered response body, on success */
+    VALUE close_err; /* close's error while another was in flight, or Qnil */
+    int status;      /* the app's status, once the response is complete */
+    int budget;      /* RubyTimeout in seconds; 0 = none */
+    double left;     /* seconds of the budget left at the call */
 } modrb_call_ctx_t;
 
 /* rb_vm.c */
 void modrb_log_exception(server_rec *s, const char *what);
+VALUE modrb_protect(VALUE (*func)(VALUE), VALUE arg, int *state);
 
 /* rb_rack.c */
 VALUE modrb_call_app(VALUE arg);

@@ -180,7 +180,7 @@ void modrb_log_versions(server_rec *s) {
  * re-thrown kill would have nothing above it to catch it (and where a kill
  * cannot arrive: Thread.main.kill becomes rb_exit in the caller).
  */
-static VALUE modrb_protect(VALUE (*func)(VALUE), VALUE arg, int *state) {
+VALUE modrb_protect(VALUE (*func)(VALUE), VALUE arg, int *state) {
     VALUE v = rb_protect(func, arg, state);
 
     if (*state != 0) {
@@ -703,6 +703,7 @@ static VALUE modrb_worker_loop(VALUE arg) {
         ctx.vm = vm;
         ctx.req = req;
         ctx.app = modrb_app;
+        ctx.close_err = Qnil;
 
         /* A kill during the request is re-thrown by modrb_protect before
          * the request is completed: the exit handler answers it with 500
@@ -714,6 +715,14 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
         if (failed) {
             modrb_log_exception(vm->s, "handling request");
+        }
+
+        /* close raised while that exception was in flight: logged after it
+         * (modrb_close_body, finding 26). */
+        if (!NIL_P(ctx.close_err)) {
+            rb_set_errinfo(ctx.close_err);
+            modrb_log_exception(vm->s, "closing body");
+            ctx.close_err = Qnil;
         }
 
         apr_thread_mutex_lock(req->mutex);

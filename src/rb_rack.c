@@ -301,17 +301,119 @@ void modrb_rack_init(void) {
     rb_gc_register_address(&modrb_errors_class);
 }
 
-static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
-    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
+/*
+ * The app's call and the whole buffered response: status, headers, each.
+ * From the moment the app has returned a body, ctx->body holds it, so
+ * modrb_close_body closes it whatever happens next (finding 26). Nothing
+ * here touches req->status: a failure must not leave the app's status
+ * behind for the handler to send (a 302 with the app's Location, a 204).
+ */
+static VALUE modrb_run_app(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    request_rec *r = ctx->req->r;
+    VALUE triple, headers, out;
+    int status;
 
-    return rb_funcall(ctx->app, rb_intern("call"), 1, ctx->env);
+    triple = rb_funcall(ctx->app, rb_intern("call"), 1, ctx->env);
+
+    if (!RB_TYPE_P(triple, T_ARRAY) || RARRAY_LEN(triple) != 3) {
+        rb_raise(rb_eTypeError, "Rack app must return a 3-element array");
+    }
+
+    ctx->body = rb_ary_entry(triple, 2);
+
+    status = NUM2INT(rb_funcall(rb_ary_entry(triple, 0), rb_intern("to_i"), 0));
+
+    if (status < 100 || status > 599) {
+        rb_raise(rb_eRangeError, "Rack status %d is outside 100..599", status);
+    }
+
+    headers = rb_ary_entry(triple, 1);
+
+    if (!RB_TYPE_P(headers, T_HASH)) {
+        rb_raise(rb_eTypeError, "Rack headers must be a Hash");
+    }
+
+    rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
+
+    out = rb_str_new_cstr("");
+    rb_block_call(ctx->body, rb_intern("each"), 0, NULL, modrb_body_chunk, out);
+
+    ctx->status = status;
+    ctx->out = out;
+
+    RB_GC_GUARD(triple);
+
+    return out;
+}
+
+static VALUE modrb_call_block(RB_BLOCK_CALL_FUNC_ARGLIST(y, ctxv)) {
+    return modrb_run_app(ctxv);
+}
+
+/* The body's close, with no time limit (outside the Timeout, as Puma). */
+static VALUE modrb_close_call(VALUE body) {
+    return rb_funcall(body, rb_intern("close"), 0);
+}
+
+/*
+ * rb_ensure's ensure function: Rack requires close on every path (SPEC.rdoc
+ * "close must always be called"), so it runs after a raise in the app, the
+ * status, the headers or each, after a Timeout, and while a kill unwinds.
+ * rb_ec_ensure (eval.c:1160-1167) saves errinfo and the tag state before
+ * calling this and restores both after, so the exception in flight survives.
+ *
+ * An error raised by close is logged and the response kept: with streaming,
+ * close runs after the response is on the wire, so log-only is the one
+ * behaviour that stays the same for buffered and streamed bodies. While an
+ * exception is in flight, the close error is kept in ctx->close_err and the
+ * worker logs it after that exception, so the log reads in order; otherwise
+ * (success, or a kill unwinding) it is logged here.
+ */
+static VALUE modrb_close_body(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    VALUE in_flight = rb_errinfo();
+    int state = 0;
+
+    if (ctx->body == Qundef || !rb_respond_to(ctx->body, rb_intern("close"))) {
+        return Qnil;
+    }
+
+    modrb_protect(modrb_close_call, ctx->body, &state);
+
+    if (state != 0) {
+        if (rb_obj_is_kind_of(in_flight, rb_eException)) {
+            ctx->close_err = rb_errinfo();
+            rb_set_errinfo(Qnil);
+        } else {
+            modrb_log_exception(ctx->vm->s, "closing body");
+        }
+    }
+
+    RB_GC_GUARD(in_flight);
+
+    return Qnil;
+}
+
+/* The app's call and its response under the request's budget. */
+static VALUE modrb_run_timed(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    VALUE args[1];
+
+    if (ctx->budget <= 0) {
+        return modrb_run_app(arg);
+    }
+
+    args[0] = DBL2NUM(ctx->left);
+
+    return rb_block_call(rb_const_get(rb_cObject, rb_intern("Timeout")),
+                         rb_intern("timeout"), 1, args, modrb_call_block, arg);
 }
 
 VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
     VALUE env = rb_hash_new();
-    VALUE triple, body, out;
 
     modrb_env_set(env, "REQUEST_METHOD", r->method);
     modrb_env_path(env, r);
@@ -352,45 +454,24 @@ VALUE modrb_call_app(VALUE arg) {
                      spent);
         }
 
-        if (secs > 0) {
-            VALUE args[1];
-
-            ctx->env = env;
-            args[0] = DBL2NUM(left);
-
-            triple = rb_block_call(
-                rb_const_get(rb_cObject, rb_intern("Timeout")),
-                rb_intern("timeout"), 1, args, modrb_call_block, (VALUE)ctx);
-        } else {
-            triple = rb_funcall(ctx->app, rb_intern("call"), 1, env);
-        }
+        ctx->budget = secs;
+        ctx->left = left;
     }
 
-    if (!RB_TYPE_P(triple, T_ARRAY) || RARRAY_LEN(triple) != 3) {
-        rb_raise(rb_eTypeError, "Rack pp must return a 3-element array");
-    }
+    /* ctx lives in modrb_worker_loop's frame on this worker's machine stack,
+     * which the GC scans conservatively (vm.c:3724-3729 for other threads,
+     * gc.c mark_current_machine_context for this one), so env, body and out
+     * stay alive through close. */
+    ctx->env = env;
+    ctx->body = Qundef;
+    ctx->out = Qnil;
+    ctx->status = 0;
 
-    ctx->req->status =
-        NUM2INT(rb_funcall(rb_ary_entry(triple, 0), rb_intern("to_i"), 0));
+    rb_ensure(modrb_run_timed, (VALUE)ctx, modrb_close_body, (VALUE)ctx);
 
-    {
-        VALUE headers = rb_ary_entry(triple, 1);
+    /* Only now, with call, status, headers, each and close done: on any
+     * failure the handler answers 500 and the app's status is never used. */
+    ctx->req->status = ctx->status;
 
-        if (!RB_TYPE_P(headers, T_HASH)) {
-            rb_raise(rb_eTypeError, "Rack headers  must be a Hash");
-        }
-
-        rb_hash_foreach(headers, modrb_set_header, (VALUE)r);
-    }
-
-    body = rb_ary_entry(triple, 2);
-    out = rb_str_new_cstr("");
-
-    rb_block_call(body, rb_intern("each"), 0, NULL, modrb_body_chunk, out);
-
-    if (rb_respond_to(body, rb_intern("close"))) {
-        rb_funcall(body, rb_intern("close"), 0);
-    }
-
-    return out;
+    return ctx->out;
 }

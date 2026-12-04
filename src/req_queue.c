@@ -61,6 +61,12 @@ apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why) {
 
     *why = MODRB_REFUSE_NONE;
 
+    /* First: a failed app's child may have no VM at all (finding 33). */
+    if (modrb_abort_failed()) {
+        *why = MODRB_REFUSE_FAILED;
+        return APR_EINVAL;
+    }
+
     if (modrb_vm == NULL || !modrb_vm->app_loaded) {
         *why = MODRB_REFUSE_NO_APP;
         return APR_EINVAL;
@@ -83,6 +89,11 @@ apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why) {
 /* Stopping, or no worker alive right now: queued requests can't be served.
  * MODRB_REFUSE_NONE if they can. */
 modrb_refusal_t modrb_vm_unavailable(void) {
+    /* Unix: also set by a sibling child, through the shared counter. */
+    if (modrb_abort_failed()) {
+        return MODRB_REFUSE_FAILED;
+    }
+
     if (modrb_vm == NULL) {
         return MODRB_REFUSE_NONE;
     }
@@ -112,7 +123,7 @@ modrb_refusal_t modrb_vm_unavailable(void) {
  */
 static const char *const modrb_refusal_text[MODRB_REFUSE_COUNT] = {
     "", "no Ruby app loaded", "no live Ruby worker (replacement deferred)",
-    "the Ruby VM is stopping"};
+    "the Ruby VM is stopping", "the app aborted too often"};
 static volatile apr_uint32_t modrb_refused[MODRB_REFUSE_COUNT];
 static volatile apr_uint64_t modrb_refused_logged[MODRB_REFUSE_COUNT];
 
@@ -124,6 +135,16 @@ void modrb_refusal_note(server_rec *s, modrb_refusal_t why) {
     apr_uint32_t n;
 
     if (why <= MODRB_REFUSE_NONE || why >= MODRB_REFUSE_COUNT) {
+        return;
+    }
+
+    /* Finding 33: the one error line was logged when the app failed; each
+     * refused request only at debug. */
+    if (why == MODRB_REFUSE_FAILED) {
+        ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, s,
+                     "mod_rb: refused a request with 503: %s; serving 503 "
+                     "until httpd is restarted",
+                     modrb_refusal_text[why]);
         return;
     }
 

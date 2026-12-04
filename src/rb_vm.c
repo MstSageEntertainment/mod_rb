@@ -9,20 +9,9 @@ APLOG_USE_MODULE(rb);
 /*
  * ruby_init installs a console control handler that claims Ctrl+C before
  * Apache's sees t. Windows calls handlers in reverse reistration order,
- * so registering ours after  ruby_init uts it in front.
- *
- * ap_signal_parent is exported by libhttpd but declared only in the winnt
- * MPM's private header, so it is decclared here. The enum ordere matches
- * httpd's and has been stable since 2.0
+ * so registering ours after  ruby_init uts it in front. ap_signal_parent is
+ * declared in mod_rb.h.
  */
-typedef enum {
-    MODRB_SIGNAL_PARENT_SHUTDOWN,
-    MODRB_SIGNAL_PARENT_RESTART,
-    MODRB_SIGNAL_PARENT_RESTART_GRACEFUL
-} modrb_signal_parent_e;
-
-AP_DECLARE(void) ap_signal_parent(modrb_signal_parent_e type);
-
 static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
     switch (ctrl_type) {
     case CTRL_C_EVENT:
@@ -37,6 +26,7 @@ static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
 #else /* not WIN32 */
 #include <signal.h>
 #include <pthread.h>
+#include <unistd.h> /* getpid */
 
 /*
  * httpd's process signals stay httpd's (finding 17). The MPMs block every
@@ -146,6 +136,106 @@ static void modrb_sig_give_back_app(modrb_vm_t *vm) {
             }
         }
     }
+}
+
+/*
+ * Finding 33: around ruby_cleanup, give back every signal whose handler is
+ * Ruby's (a trap the app set at runtime, or in at_exit code). Run before it,
+ * so no app-trapped handler is installed while the VM is torn down: Ruby's
+ * sighandler reads the VM struct while system_working is set
+ * (thread_pthread.c:2674-2687), and after the timer thread is stopped it only
+ * writes to a pipe nobody reads, so the signal is lost (prefork's graceful
+ * exit for an app restart was). Run again after it: at_exit code may have
+ * trapped something, and ruby_sig_finalize (signal.c:1471-1478) leaves SIGINT
+ * SIG_IGN unless it was Ruby's, then SIG_DFL. Plain C, no Ruby calls.
+ */
+static void modrb_sig_give_back_end(modrb_vm_t *vm, int after_cleanup) {
+    int i, j;
+
+    for (i = 0; i < MODRB_NSIGS; i++) {
+        struct sigaction now;
+        void *h;
+        int ruby = 0;
+
+        sigaction(modrb_sigs[i], NULL, &now);
+        h = modrb_sig_handler_of(&now);
+
+        if (h == modrb_sig_handler_of(&modrb_sig_record.before[i])) {
+            continue;
+        }
+
+        for (j = 0; j < modrb_n_ruby; j++) {
+            if (h == modrb_ruby_handlers[j]) {
+                ruby = 1;
+                break;
+            }
+        }
+
+        if (ruby) {
+            sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
+                         "mod_rb: gave SIG%s back to httpd (the app trapped "
+                         "it at runtime)",
+                         modrb_sig_names[i]);
+        } else if (after_cleanup && modrb_sigs[i] == SIGINT &&
+                   (h == (void *)SIG_IGN || h == (void *)SIG_DFL)) {
+            sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
+            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
+                         "mod_rb: gave SIGINT back to httpd (ruby_cleanup "
+                         "reset it)");
+        }
+    }
+}
+
+/*
+ * Finding 33: a SignalException that reaches the VM thread is httpd's
+ * signal only if Ruby's handler is installed for it now, i.e. the app
+ * trapped it at runtime, after mod_rb gave it back (signal.c:1095-1131 then
+ * raises it into the main thread). Put httpd's handler back and send the
+ * signal again, so httpd acts on it as it meant to; not an app abort.
+ * Otherwise (the handler is still httpd's) the exception was an object the
+ * app raised into this thread. signo is read from the exception's hidden
+ * ivar, so no Ruby method runs. Returns 1 if the signal was handed back.
+ */
+static int modrb_sig_hand_back(modrb_vm_t *vm, VALUE err) {
+    VALUE v;
+    int signo;
+    int i;
+
+    if (!rb_obj_is_kind_of(err, rb_eSignal)) {
+        return 0;
+    }
+
+    v = rb_attr_get(err, rb_intern("signo"));
+    if (!FIXNUM_P(v)) {
+        return 0;
+    }
+
+    signo = FIX2INT(v);
+
+    for (i = 0; i < MODRB_NSIGS; i++) {
+        struct sigaction now;
+
+        if (modrb_sigs[i] != signo) {
+            continue;
+        }
+
+        sigaction(signo, NULL, &now);
+        if (modrb_sig_handler_of(&now) ==
+            modrb_sig_handler_of(&modrb_sig_record.before[i])) {
+            return 0;
+        }
+
+        sigaction(signo, &modrb_sig_record.before[i], NULL);
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                     "mod_rb: httpd signal SIG%s reached Ruby (the app "
+                     "trapped it at runtime); handed back to httpd",
+                     modrb_sig_names[i]);
+        kill(getpid(), signo);
+        return 1;
+    }
+
+    return 0;
 }
 #endif /* ifdef WIN32 */
 
@@ -1074,6 +1164,7 @@ static VALUE modrb_sup_wait_body(VALUE arg) {
 }
 
 static void modrb_absorb(modrb_vm_t *vm, const char *what, int log);
+static void modrb_vm_aborted(modrb_vm_t *vm, const char *where);
 
 typedef struct {
     modrb_worker_t *w;
@@ -1143,10 +1234,7 @@ static void modrb_deadlines_enforce(modrb_vm_t *vm, modrb_sup_wait_t *sw,
         rb_protect(modrb_deadline_raise_body, (VALUE)&a, &state);
 
         if (state) {
-            modrb_absorb(vm,
-                         "ignored an exception raised into the VM thread "
-                         "(while enforcing a request timeout)",
-                         1);
+            modrb_vm_aborted(vm, "while enforcing a request timeout");
         }
     }
 }
@@ -1190,6 +1278,93 @@ static void modrb_absorb(modrb_vm_t *vm, const char *what, int log) {
     }
 
     rb_set_errinfo(Qnil);
+}
+
+/*
+ * Finding 33: an exception reached the VM thread, Ruby's main thread, inside
+ * one of its protected calls. What can arrive there (Ruby 4.0.9): the
+ * exception of a thread with abort_on_exception, or of any thread under
+ * Thread.abort_on_exception or $DEBUG (thread.c:745-746, forwarded at
+ * :774-777); a thread's SystemExit (:726-731) or fatal (:720-724); the
+ * deadlock check's fatal (:5918-5924); Thread.main.raise (:2969); and a
+ * signal's exception after an app's runtime trap (signal.c:1095-1131). All
+ * but the signal are the app ending the VM: as Puma ends its process,
+ * RubyAppAbort restart (the default) gets a new child, and past
+ * MODRB_ABORT_MAX in the window the app is failed (503 until httpd is
+ * restarted). RubyAppAbort ignore logs it and goes on (before r53, always).
+ *
+ * Either way the VM stops as at shutdown: queued requests get 503, new ones
+ * are refused, and the workers end after their current request (bounded by
+ * RubyTimeout, as always); then modrb_vm_main asks for the new child.
+ */
+static void modrb_vm_aborted(modrb_vm_t *vm, const char *where) {
+    VALUE err = rb_errinfo();
+    const char *kind;
+    char what[256];
+    int n = 0;
+    int failed;
+
+#ifndef WIN32
+    if (modrb_sig_hand_back(vm, err)) {
+        rb_set_errinfo(Qnil);
+        return;
+    }
+#endif
+
+    if (vm->app_abort == MODRB_APP_ABORT_IGNORE) {
+        apr_snprintf(what, sizeof(what),
+                     "ignored an exception raised into the VM thread (%s)",
+                     where);
+        modrb_absorb(vm, what, 1);
+        return;
+    }
+
+    kind = rb_obj_is_kind_of(err, rb_eSystemExit) ? "SystemExit"
+           : rb_obj_is_kind_of(err, rb_eFatal)    ? "fatal"
+                                                  : "an exception";
+
+    if (apr_atomic_read32(&vm->ending) != MODRB_ENDING_NONE) {
+        apr_snprintf(what, sizeof(what),
+                     "the app ended the Ruby VM again (%s) while it was "
+                     "stopping",
+                     kind);
+        modrb_absorb(vm, what, 1);
+        return;
+    }
+
+    failed = modrb_abort_record(vm->s, &n);
+
+    if (failed) {
+        apr_snprintf(what, sizeof(what),
+                     "the app ended the Ruby VM (%s; abort %d in %d s, over "
+                     "the limit of %d)",
+                     kind, n, MODRB_ABORT_WINDOW_SEC, MODRB_ABORT_MAX);
+    } else if (n > 0) {
+        apr_snprintf(what, sizeof(what),
+                     "the app ended the Ruby VM (%s; abort %d of at most %d "
+                     "in %d s); restarting the child",
+                     kind, n, MODRB_ABORT_MAX, MODRB_ABORT_WINDOW_SEC);
+    } else {
+        /* Not counted: this child's generation is no longer current. */
+        apr_snprintf(what, sizeof(what),
+                     "the app ended the Ruby VM (%s); restarting the child",
+                     kind);
+    }
+
+    modrb_absorb(vm, what, 1);
+
+    if (failed) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
+                     "mod_rb: the app aborted %d times in %d s; serving 503 "
+                     "until httpd is restarted",
+                     n, MODRB_ABORT_WINDOW_SEC);
+    }
+
+    apr_atomic_set32(&vm->ending,
+                     failed ? MODRB_ENDING_FAILED : MODRB_ENDING_RESTART);
+    apr_atomic_set32(&vm->stopping, 1);
+    modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+    apr_queue_term(vm->queue);
 }
 
 /*
@@ -1250,8 +1425,9 @@ static int modrb_start_worker(modrb_vm_t *vm, modrb_sup_t *sup,
  * Exceptions raised into this thread (Thread.main.raise, a thread's
  * SystemExit forwarded to the main thread, abort_on_exception) can only
  * arrive inside the two protected calls, the wait and starting a thread;
- * everything else here is C. They are logged and ignored: httpd, not the
- * app, decides when this process stops. All state is in *sup, outside the
+ * everything else here is C. modrb_vm_aborted decides (finding 33): with
+ * RubyAppAbort restart the VM stops and the child is replaced, with ignore
+ * they are logged and ignored. All state is in *sup, outside the
  * protected calls, so none is lost when one of them ends early.
  */
 static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
@@ -1345,10 +1521,7 @@ static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
         rb_protect(modrb_sup_wait_body, (VALUE)sup, &state);
 
         if (state) {
-            modrb_absorb(vm,
-                         "ignored an exception raised into the VM thread "
-                         "(while waiting)",
-                         1);
+            modrb_vm_aborted(vm, "while waiting");
         }
 
         /* Runs whether or not the wait ended in an exception. */
@@ -1546,10 +1719,22 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
                      "mod_rb: shutting down Ruby VM");
 
+#ifndef WIN32
+        modrb_sig_give_back_end(vm, 0);
+#endif
         ruby_cleanup(0);
+#ifndef WIN32
+        modrb_sig_give_back_end(vm, 1);
+#endif
 
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
                      "mod_rb: VM thread stopped");
+    }
+
+    /* Finding 33: the app ended the VM and may restart. Plain C from here;
+     * on worker/event this doesn't return. */
+    if (apr_atomic_read32(&vm->ending) == MODRB_ENDING_RESTART) {
+        modrb_abort_recycle(vm->s, vm->pool);
     }
 
     apr_thread_exit(thread, APR_SUCCESS);
@@ -1578,11 +1763,12 @@ static apr_status_t modrb_vm_stop(void *data) {
 }
 
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
-                    int app_kind, int threads) {
+                    int app_kind, int threads, int app_abort) {
     modrb_vm_t *vm = apr_pcalloc(p, sizeof(*vm));
     int depth = 0;
 
     vm->s = s;
+    vm->app_abort = app_abort;
     vm->pool = p;
     vm->threads = threads > 0 ? threads : MODRB_THREADS_DEFAULT;
     vm->app_path = app_path;

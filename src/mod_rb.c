@@ -458,6 +458,36 @@ static const char *modrb_set_temp_dir(cmd_parms *cmd, void *dummy,
 }
 
 /*
+ * RubyAppAbort restart|ignore (finding 33): what happens when the app ends
+ * the Ruby VM (an abort_on_exception thread, a thread's SystemExit, fatal,
+ * Thread.main.raise). restart, the default, gets a new child; past
+ * MODRB_ABORT_MAX aborts in MODRB_ABORT_WINDOW_SEC the app answers 503
+ * until httpd is restarted. ignore logs it and keeps the VM. Server config
+ * only.
+ */
+static const char *modrb_set_app_abort(cmd_parms *cmd, void *dummy,
+                                       const char *arg) {
+    modrb_srv_cfg_t *cfg;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+
+    if (strcasecmp(arg, "restart") == 0) {
+        cfg->app_abort = MODRB_APP_ABORT_RESTART;
+    } else if (strcasecmp(arg, "ignore") == 0) {
+        cfg->app_abort = MODRB_APP_ABORT_IGNORE;
+    } else {
+        return "RubyAppAbort: restart or ignore";
+    }
+
+    return NULL;
+}
+
+/*
  * Step 5c: the canonical path of an open file or directory, read from the
  * handle itself, so every junction or symlink on the way is resolved and
  * nothing can change between the containment check and the open. Both the
@@ -767,6 +797,9 @@ static const command_rec modrb_cmds[] = {
                   ACCESS_CONF,
                   "Directory whose files the app may have httpd send (a "
                   "body's to_path, an X-Sendfile header); repeatable"),
+    AP_INIT_TAKE1("RubyAppAbort", modrb_set_app_abort, NULL, RSRC_CONF,
+                  "restart (default): a new child when the app ends the Ruby "
+                  "VM, 503 once it has done so too often; ignore: log it"),
     {NULL}};
 
 /*
@@ -1096,7 +1129,20 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     /* After RubyEnv (TMP, TEMP and TMPDIR may come from it). */
     modrb_temp_dir_init(p, s, cfg);
 
-    modrb_vm_start(p, s, app_path, cfg->app_kind, cfg->threads);
+    /* Finding 33: an app that aborted too often in this httpd's run isn't
+     * loaded again; every request gets 503 (debug line each). */
+    if (modrb_abort_child_init(p, s) &&
+        cfg->app_abort != MODRB_APP_ABORT_IGNORE) {
+        if (app_path != NULL) {
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                         "mod_rb: not loading %s: the app aborted too often; "
+                         "serving 503 until httpd is restarted",
+                         app_path);
+        }
+        return;
+    }
+
+    modrb_vm_start(p, s, app_path, cfg->app_kind, cfg->threads, cfg->app_abort);
 }
 
 /* How much one ap_get_brigade call asks for while reading a request body. */
@@ -1604,7 +1650,10 @@ static int modrb_handler(request_rec *r) {
 static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
                              apr_pool_t *ptemp, server_rec *s) {
     modrb_log_versions(s);
-    return OK;
+
+    /* The app abort counter (finding 33): a startup error if it can't be
+     * set up, rather than restarting an aborting app without a limit. */
+    return modrb_abort_post_config(pconf, ptemp, s);
 }
 
 static void modrb_register_hooks(apr_pool_t *p) {

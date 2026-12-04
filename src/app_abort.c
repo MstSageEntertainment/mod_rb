@@ -1,0 +1,671 @@
+/*
+ * mod_rb - finding 33: the app's abort counter and the child's restart.
+ * Apache side: no Ruby headers (mod_rb.h only).
+ *
+ * An app that ends the Ruby VM (an abort_on_exception thread, a thread's
+ * SystemExit, fatal, Thread.main.raise) gets a new child, as Puma would end
+ * its process. Past MODRB_ABORT_MAX aborts in MODRB_ABORT_WINDOW_SEC the app
+ * is failed: 503 until httpd is restarted. The count must survive mod_rb's
+ * own restarts and reset on an admin's restart, stop or start:
+ *
+ * - Unix: an anonymous shared memory segment (apr_shm_create with a NULL
+ *   name: mmap MAP_SHARED|MAP_ANON here, APR_USE_SHMEM_MMAP_ANON; apr_shm.h
+ *   "Passing a NULL 'file' parameter ... anonymous shared memory segments")
+ *   created once in the parent and kept across restarts through
+ *   ap_retained_data, which holds only the apr_shm_t pointer (config.c
+ *   2519-2533, ap_pglobal). Children inherit the mapping. Every post_config
+ *   in the parent (every admin restart; a stop and start is a new process)
+ *   zeroes it and records the generation, which an admin restart advances
+ *   before the next config cycle (event.c:3427, prefork.c:1172). mod_rb's
+ *   own child exits run nothing in the parent, so they keep the count.
+ *   Nothing on disk, so no other local account can change it.
+ * - mpm_winnt: the child is a new process, not a fork, and mod_rb's restart
+ *   (ap_signal_parent) advances the generation like an admin's
+ *   (mpm_winnt.c:874), so the count is a file in <DefaultRuntimeDir>/mod_rb
+ *   (explicit protected DACL: this account and Administrators), keyed by
+ *   the parent's pid, its creation time and the generation, plus a marker
+ *   that tells the next generation the restart was mod_rb's. Updates take
+ *   a lock file and replace the data file by rename.
+ */
+
+#include "mod_rb.h"
+#include "http_main.h"  /* ap_pglobal */
+#include "mpm_common.h" /* AP_SIG_GRACEFUL, ap_run_child_stopping */
+#include "scoreboard.h"
+#include "apr_file_io.h"
+#include "apr_shm.h"
+
+#include <stddef.h> /* offsetof */
+#include <stdlib.h> /* getenv, strtoul, exit */
+#include <string.h> /* memset, memmove, strcmp */
+
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h> /* SetNamedSecurityInfoW */
+#else
+#include <signal.h> /* kill */
+#include <unistd.h> /* getpid */
+#endif
+
+APLOG_USE_MODULE(rb);
+
+#ifndef _WIN32
+/* ------------------------------------------------------------------ Unix */
+
+typedef struct {
+    volatile apr_uint32_t gen;    /* set by the parent's post_config */
+    volatile apr_uint32_t failed; /* the app aborted too often */
+    volatile apr_uint32_t seq;    /* next slot in at[] */
+    volatile apr_uint32_t at[MODRB_ABORT_MAX + 1]; /* seconds; 0 = unused */
+} modrb_abort_shm_t;
+
+#define MODRB_ABORT_RETAINED "mod_rb_aborts"
+
+typedef struct {
+    apr_shm_t *shm; /* created once, in ap_pglobal */
+} modrb_abort_retained_t;
+
+/* Set in the parent's post_config; every child inherits the pointer and the
+ * mapping across fork. */
+static modrb_abort_shm_t *modrb_aborts = NULL;
+static apr_uint32_t modrb_my_gen; /* this child's generation */
+
+static apr_uint32_t modrb_generation(void) {
+    int gen = 0;
+
+    ap_mpm_query(AP_MPMQ_GENERATION, &gen);
+
+    return (apr_uint32_t)gen;
+}
+
+int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
+                            server_rec *s) {
+    modrb_abort_retained_t *ret = ap_retained_data_get(MODRB_ABORT_RETAINED);
+
+    if (ret == NULL) {
+        ret = ap_retained_data_create(MODRB_ABORT_RETAINED, sizeof(*ret));
+    }
+
+    /* Once per parent: post_config's config-check pass and every restart
+     * find the same segment. */
+    if (ret->shm == NULL) {
+        apr_status_t rv = apr_shm_create(&ret->shm, sizeof(modrb_abort_shm_t),
+                                         NULL, ap_pglobal);
+
+        if (rv != APR_SUCCESS) {
+            ret->shm = NULL;
+            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s,
+                         "mod_rb: could not create the app abort counter "
+                         "(anonymous shared memory)");
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+
+    modrb_aborts = apr_shm_baseaddr_get(ret->shm);
+
+    /* A new config cycle in this parent: an admin's restart (or the start).
+     * The count starts again. */
+    memset((void *)modrb_aborts, 0, sizeof(*modrb_aborts));
+    apr_atomic_set32(&modrb_aborts->gen, modrb_generation());
+
+    return OK;
+}
+
+static int modrb_abort_mine(void) {
+    return modrb_aborts != NULL &&
+           apr_atomic_read32(&modrb_aborts->gen) == modrb_my_gen;
+}
+
+int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
+    modrb_my_gen = modrb_generation();
+
+    return modrb_abort_failed();
+}
+
+int modrb_abort_failed(void) {
+    return modrb_abort_mine() && apr_atomic_read32(&modrb_aborts->failed) != 0;
+}
+
+int modrb_abort_record(server_rec *s, int *n) {
+    apr_uint32_t now = (apr_uint32_t)apr_time_sec(apr_time_now());
+    apr_uint32_t i;
+    int count = 0;
+
+    *n = 0;
+
+    /* An old generation's child, still draining after an admin restart,
+     * doesn't count into the new generation. */
+    if (!modrb_abort_mine()) {
+        return 0;
+    }
+
+    i = apr_atomic_inc32(&modrb_aborts->seq) % (MODRB_ABORT_MAX + 1);
+    apr_atomic_set32(&modrb_aborts->at[i], now);
+
+    for (i = 0; i < MODRB_ABORT_MAX + 1; i++) {
+        apr_uint32_t at = apr_atomic_read32(&modrb_aborts->at[i]);
+
+        if (at != 0 && now - at < MODRB_ABORT_WINDOW_SEC) {
+            count++;
+        }
+    }
+
+    *n = count;
+
+    if (count > MODRB_ABORT_MAX) {
+        apr_atomic_set32(&modrb_aborts->failed, 1);
+    }
+
+    return apr_atomic_read32(&modrb_aborts->failed) != 0;
+}
+
+/* Busy worker slots of this process (not idle, dead or starting). */
+static int modrb_child_busy(int slot, int threads) {
+    int busy = 0;
+    int i;
+
+    for (i = 0; i < threads; i++) {
+        worker_score *ws = ap_get_scoreboard_worker_from_indexes(slot, i);
+
+        switch (ws->status) {
+        case SERVER_DEAD:
+        case SERVER_READY:
+        case SERVER_STARTING:
+        case SERVER_IDLE_KILL:
+            break;
+        default:
+            busy++;
+        }
+    }
+
+    return busy;
+}
+
+/*
+ * worker, event (and any other threaded Unix MPM): no public way to end a
+ * child gracefully (signal_threads is static, worker.c:311, event.c:625; a
+ * self-SIGTERM only wakes the pod loop, event.c:2765-2790). So: wait until
+ * this process's other connections are done, bounded, then do what
+ * clean_child_exit does short of destroying pchild (the MPM's threads are
+ * still alive and use it): child_stopping, then exit(0), which the parent
+ * treats as a normal exit and refills (mpm_unix.c:386-410, event.c:3173-3200).
+ * Never APEXIT_CHILDSICK. Lost: pchild cleanups of other modules (e.g.
+ * BufferedLogs entries); per-app instances avoid all of this.
+ */
+static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild) {
+    apr_proc_t me;
+    int slot;
+    int threads = 0;
+    int busy = 0;
+    apr_time_t until =
+        apr_time_now() + apr_time_from_sec(MODRB_RECYCLE_WAIT_SEC);
+
+    me.pid = getpid();
+    slot = ap_find_child_by_pid(&me);
+    ap_mpm_query(AP_MPMQ_HARD_LIMIT_THREADS, &threads);
+
+    if (slot >= 0 && threads > 0) {
+        while ((busy = modrb_child_busy(slot, threads)) > 0 &&
+               apr_time_now() < until) {
+            apr_sleep(apr_time_from_msec(100));
+        }
+    }
+
+    if (busy > 0) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
+                     "mod_rb: ending this child (pid %d) for the app's "
+                     "restart with %d other connection(s) still busy after "
+                     "%d s; they are cut",
+                     (int)me.pid, busy, MODRB_RECYCLE_WAIT_SEC);
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb: ending this child (pid %d) for the app's "
+                     "restart; httpd starts a new one",
+                     (int)me.pid);
+    }
+
+    ap_run_child_stopping(pchild, 1);
+    exit(0);
+}
+
+void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
+    if (strcmp(ap_show_mpm(), "prefork") == 0) {
+        /* prefork's own per-child graceful exit: its AP_SIG_GRACEFUL handler
+         * (stop_listening, prefork.c:772, :365-372) ends the loop after the
+         * current connection and the child exits through clean_child_exit(0).
+         * kill, not raise: this thread blocks the signal; the main thread
+         * takes it (mod_rb's trampoline runs prefork's handler there). */
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb: ending this child (pid %d) gracefully for the "
+                     "app's restart; httpd starts a new one",
+                     (int)getpid());
+        kill(getpid(), AP_SIG_GRACEFUL);
+        return;
+    }
+
+    modrb_recycle_threaded(s, pchild);
+}
+
+#else /* _WIN32 */
+/* -------------------------------------------------------------- mpm_winnt */
+
+#define MODRB_ABORT_MAGIC 0x4142524dU /* "MRBA" */
+#define MODRB_ABORT_VERSION 1U
+
+typedef struct {
+    apr_uint32_t magic;
+    apr_uint32_t version;
+    apr_uint64_t ppid;   /* the httpd parent */
+    apr_uint64_t pctime; /* its creation time (FILETIME) */
+    apr_int64_t gen;     /* the generation that wrote it */
+    apr_int64_t marker;  /* -1, or the generation that asked for a restart */
+    apr_uint32_t failed;
+    apr_uint32_t n;
+    apr_int64_t at[MODRB_ABORT_MAX + 1]; /* seconds */
+    apr_uint32_t sum;                    /* FNV-1a of everything before it */
+} modrb_abort_rec_t;
+
+typedef struct {
+    apr_uint64_t ppid;
+    apr_uint64_t pctime;
+    apr_int64_t gen;
+} modrb_abort_key_t;
+
+static const char *modrb_abort_data = NULL;  /* the data file */
+static const char *modrb_abort_lockf = NULL; /* never replaced */
+static modrb_abort_key_t modrb_key;
+static int modrb_stale = 0; /* an older generation than the file's */
+static volatile apr_uint32_t modrb_failed = 0;
+
+static apr_uint32_t modrb_fnv(const void *p, apr_size_t n, apr_uint32_t h) {
+    const unsigned char *b = p;
+    apr_size_t i;
+
+    for (i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 16777619U;
+    }
+
+    return h;
+}
+
+static apr_uint32_t modrb_rec_sum(const modrb_abort_rec_t *r) {
+    return modrb_fnv(r, offsetof(modrb_abort_rec_t, sum), 2166136261U);
+}
+
+/* The directory and its file names: one pair per instance (ServerRoot and
+ * the config file), so instances sharing a runtime directory don't meet. */
+static const char *modrb_abort_dir(apr_pool_t *p) {
+    return ap_runtime_dir_relative(p, "mod_rb");
+}
+
+static void modrb_abort_paths(apr_pool_t *p, server_rec *s) {
+    /* The main server's defining file is the config file. */
+    const char *who = apr_pstrcat(
+        p, ap_server_root, "|", s->defn_name != NULL ? s->defn_name : "", NULL);
+    apr_uint32_t h = modrb_fnv(who, strlen(who), 2166136261U);
+    const char *dir = modrb_abort_dir(p);
+
+    modrb_abort_data = apr_psprintf(p, "%s/aborts-%08x", dir, h);
+    modrb_abort_lockf = apr_psprintf(p, "%s/aborts-%08x.lock", dir, h);
+}
+
+/* Only this process's account and Administrators, full control, inherited
+ * by the files inside, nothing inherited from above. */
+static DWORD modrb_abort_dir_acl(const char *dir, apr_pool_t *p) {
+    HANDLE tok = NULL;
+    DWORD len = 0;
+    TOKEN_USER *tu;
+    BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD asz = sizeof(admins);
+    DWORD aclsize;
+    ACL *acl;
+    int wlen;
+    wchar_t *wdir;
+    DWORD rc;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        return GetLastError();
+    }
+
+    GetTokenInformation(tok, TokenUser, NULL, 0, &len);
+    tu = apr_palloc(p, len);
+    if (!GetTokenInformation(tok, TokenUser, tu, len, &len)) {
+        rc = GetLastError();
+        CloseHandle(tok);
+        return rc;
+    }
+    CloseHandle(tok);
+
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &asz)) {
+        return GetLastError();
+    }
+
+    aclsize = sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
+              GetLengthSid(tu->User.Sid) + GetLengthSid(admins);
+    acl = apr_pcalloc(p, aclsize);
+
+    if (!InitializeAcl(acl, aclsize, ACL_REVISION) ||
+        !AddAccessAllowedAceEx(acl, ACL_REVISION,
+                               OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_ALL_ACCESS, tu->User.Sid) ||
+        !AddAccessAllowedAceEx(acl, ACL_REVISION,
+                               OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               FILE_ALL_ACCESS, admins)) {
+        return GetLastError();
+    }
+
+    wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, NULL, 0);
+    if (wlen == 0) {
+        return ERROR_NO_UNICODE_TRANSLATION;
+    }
+    wdir = apr_palloc(p, wlen * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, dir, -1, wdir, wlen);
+
+    return SetNamedSecurityInfoW(wdir, SE_FILE_OBJECT,
+                                 DACL_SECURITY_INFORMATION |
+                                     PROTECTED_DACL_SECURITY_INFORMATION,
+                                 NULL, NULL, acl, NULL);
+}
+
+int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
+                            server_rec *s) {
+    const char *dir = modrb_abort_dir(ptemp);
+    apr_status_t rv = apr_dir_make(dir, APR_FPROT_OS_DEFAULT, ptemp);
+    DWORD rc;
+
+    if (rv != APR_SUCCESS && !APR_STATUS_IS_EEXIST(rv)) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s,
+                     "mod_rb: could not create %s for the app abort counter",
+                     dir);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* Set on every start: whatever the runtime directory would pass down
+     * (Authenticated Users Modify, say) must not reach the counter. */
+    rc = modrb_abort_dir_acl(dir, ptemp);
+    if (rc != ERROR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, APR_FROM_OS_ERROR(rc), s,
+                     "mod_rb: could not set the access list of %s (this "
+                     "account and Administrators only) for the app abort "
+                     "counter",
+                     dir);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    return OK;
+}
+
+static void modrb_abort_key_now(modrb_abort_key_t *k) {
+    const char *env = getenv("AP_PARENT_PID"); /* set for the child only */
+    DWORD pid =
+        env != NULL ? (DWORD)strtoul(env, NULL, 10) : GetCurrentProcessId();
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    int gen = 0;
+
+    memset(k, 0, sizeof(*k));
+    k->ppid = pid;
+
+    if (h != NULL) {
+        FILETIME c, e, kt, ut;
+
+        if (GetProcessTimes(h, &c, &e, &kt, &ut)) {
+            k->pctime =
+                ((apr_uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime;
+        }
+        CloseHandle(h);
+    }
+
+    ap_mpm_query(AP_MPMQ_GENERATION, &gen);
+    k->gen = gen;
+}
+
+static int modrb_key_same_parent(const modrb_abort_rec_t *r,
+                                 const modrb_abort_key_t *k) {
+    return r->ppid == k->ppid && r->pctime == k->pctime;
+}
+
+static void modrb_rec_fresh(modrb_abort_rec_t *r, const modrb_abort_key_t *k) {
+    memset(r, 0, sizeof(*r));
+    r->magic = MODRB_ABORT_MAGIC;
+    r->version = MODRB_ABORT_VERSION;
+    r->ppid = k->ppid;
+    r->pctime = k->pctime;
+    r->gen = k->gen;
+    r->marker = -1;
+}
+
+/* Under the lock. 1: a valid record; 0: none (no file); -1: damaged. */
+static int modrb_rec_read(modrb_abort_rec_t *r, apr_pool_t *p) {
+    apr_file_t *f;
+    apr_size_t got = 0;
+    apr_status_t rv =
+        apr_file_open(&f, modrb_abort_data, APR_FOPEN_READ | APR_FOPEN_BINARY,
+                      APR_FPROT_OS_DEFAULT, p);
+
+    if (rv != APR_SUCCESS) {
+        return APR_STATUS_IS_ENOENT(rv) ? 0 : -1;
+    }
+
+    memset(r, 0, sizeof(*r));
+    rv = apr_file_read_full(f, r, sizeof(*r), &got);
+    apr_file_close(f);
+
+    if (got != sizeof(*r) || r->magic != MODRB_ABORT_MAGIC ||
+        r->version != MODRB_ABORT_VERSION || r->sum != modrb_rec_sum(r) ||
+        r->n > MODRB_ABORT_MAX + 1) {
+        return -1;
+    }
+
+    return 1;
+}
+
+/* Under the lock: write a temporary file, then rename it over the data
+ * file (MoveFileEx with replace; nobody else holds it open). */
+static apr_status_t modrb_rec_write(modrb_abort_rec_t *r, apr_pool_t *p) {
+    const char *tmp =
+        apr_psprintf(p, "%s.%lu.tmp", modrb_abort_data, GetCurrentProcessId());
+    apr_file_t *f;
+    apr_status_t rv;
+
+    r->sum = modrb_rec_sum(r);
+
+    rv = apr_file_open(&f, tmp,
+                       APR_FOPEN_WRITE | APR_FOPEN_CREATE | APR_FOPEN_TRUNCATE |
+                           APR_FOPEN_BINARY,
+                       APR_FPROT_OS_DEFAULT, p);
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
+
+    rv = apr_file_write_full(f, r, sizeof(*r), NULL);
+    if (rv == APR_SUCCESS) {
+        rv = apr_file_sync(f);
+    }
+    apr_file_close(f);
+
+    if (rv == APR_SUCCESS) {
+        rv = apr_file_rename(tmp, modrb_abort_data, p);
+    }
+
+    if (rv != APR_SUCCESS) {
+        apr_file_remove(tmp, p);
+    }
+
+    return rv;
+}
+
+static apr_status_t modrb_lock(apr_file_t **lf, apr_pool_t *p) {
+    apr_status_t rv =
+        apr_file_open(lf, modrb_abort_lockf,
+                      APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_CREATE,
+                      APR_FPROT_OS_DEFAULT, p);
+
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
+
+    rv = apr_file_lock(*lf, APR_FLOCK_EXCLUSIVE);
+    if (rv != APR_SUCCESS) {
+        apr_file_close(*lf);
+    }
+
+    return rv;
+}
+
+static void modrb_unlock(apr_file_t *lf) {
+    apr_file_unlock(lf);
+    apr_file_close(lf);
+}
+
+int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
+    apr_pool_t *p;
+    apr_file_t *lf;
+    modrb_abort_rec_t r;
+    apr_status_t rv;
+    int got;
+
+    modrb_abort_paths(pchild, s);
+    modrb_abort_key_now(&modrb_key);
+
+    apr_pool_create(&p, pchild);
+
+    rv = modrb_lock(&lf, p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                     "mod_rb: could not lock %s; the app abort count starts "
+                     "again in this child",
+                     modrb_abort_lockf);
+        apr_pool_destroy(p);
+        return 0;
+    }
+
+    got = modrb_rec_read(&r, p);
+
+    if (got <= 0) {
+        if (got < 0) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
+                         "mod_rb: %s is damaged; the app abort count starts "
+                         "again",
+                         modrb_abort_data);
+        }
+        modrb_rec_fresh(&r, &modrb_key);
+    } else if (modrb_key_same_parent(&r, &modrb_key) &&
+               r.gen == modrb_key.gen) {
+        /* The same generation: a child replaced without a restart. */
+    } else if (modrb_key_same_parent(&r, &modrb_key) && r.marker >= 0 &&
+               r.marker == modrb_key.gen - 1) {
+        /* The restart mod_rb asked for: keep the count. */
+        r.gen = modrb_key.gen;
+        r.marker = -1;
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb: the app abort count (%u in the last %d s) "
+                     "carries over mod_rb's own restart",
+                     r.n, MODRB_ABORT_WINDOW_SEC);
+    } else if (!modrb_key_same_parent(&r, &modrb_key) ||
+               modrb_key.gen > r.gen) {
+        /* An admin's restart, stop or start. */
+        modrb_rec_fresh(&r, &modrb_key);
+    } else {
+        /* Older than the file: draining after a restart. Don't write. */
+        modrb_stale = 1;
+        modrb_unlock(lf);
+        apr_pool_destroy(p);
+        return 0;
+    }
+
+    rv = modrb_rec_write(&r, p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s, "mod_rb: could not write %s",
+                     modrb_abort_data);
+    }
+
+    modrb_unlock(lf);
+    apr_pool_destroy(p);
+
+    apr_atomic_set32(&modrb_failed, r.failed != 0);
+
+    return r.failed != 0;
+}
+
+int modrb_abort_failed(void) { return apr_atomic_read32(&modrb_failed) != 0; }
+
+int modrb_abort_record(server_rec *s, int *n) {
+    apr_int64_t now = apr_time_sec(apr_time_now());
+    apr_pool_t *p;
+    apr_file_t *lf;
+    modrb_abort_rec_t r;
+    apr_status_t rv;
+    apr_uint32_t i, kept = 0;
+
+    *n = 0;
+
+    if (modrb_stale || modrb_abort_data == NULL) {
+        return 0;
+    }
+
+    apr_pool_create_unmanaged_ex(&p, NULL, NULL);
+
+    rv = modrb_lock(&lf, p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                     "mod_rb: could not lock %s; this abort is not counted",
+                     modrb_abort_lockf);
+        apr_pool_destroy(p);
+        return 0;
+    }
+
+    if (modrb_rec_read(&r, p) <= 0) {
+        modrb_rec_fresh(&r, &modrb_key);
+    } else if (!modrb_key_same_parent(&r, &modrb_key) ||
+               r.gen != modrb_key.gen) {
+        /* A newer generation owns the file now. */
+        modrb_stale = 1;
+        modrb_unlock(lf);
+        apr_pool_destroy(p);
+        return 0;
+    }
+
+    /* Keep the aborts still in the window, then add this one. */
+    for (i = 0; i < r.n; i++) {
+        if (now - r.at[i] < MODRB_ABORT_WINDOW_SEC) {
+            r.at[kept++] = r.at[i];
+        }
+    }
+    if (kept == MODRB_ABORT_MAX + 1) { /* already failed; keep the newest */
+        memmove(&r.at[0], &r.at[1], sizeof(r.at[0]) * MODRB_ABORT_MAX);
+        kept--;
+    }
+    r.at[kept++] = now;
+    r.n = kept;
+
+    if (r.n > MODRB_ABORT_MAX) {
+        r.failed = 1;
+    } else {
+        /* The next generation is this restart's: it keeps the count. */
+        r.marker = modrb_key.gen;
+    }
+
+    rv = modrb_rec_write(&r, p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s, "mod_rb: could not write %s",
+                     modrb_abort_data);
+    }
+
+    modrb_unlock(lf);
+    apr_pool_destroy(p);
+
+    *n = (int)r.n;
+    apr_atomic_set32(&modrb_failed, r.failed != 0);
+
+    return r.failed != 0;
+}
+
+void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
+    /* mpm_winnt's graceful restart: a new child, the old one drains. It
+     * re-reads the config and recycles every module of this instance. */
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                 "mod_rb: asking httpd for a new child for the app's restart");
+    ap_signal_parent(MODRB_SIGNAL_PARENT_RESTART);
+}
+#endif /* _WIN32 */

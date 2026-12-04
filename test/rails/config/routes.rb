@@ -60,6 +60,9 @@ Rails.application.routes.draw do
       post "broadcast"                                        # finite; n broadcasts (1..1000)
       get "status"                                            # finite (JSON)
       post "thread_abort"                                     # finite; a thread that raises under abort_on_exception
+      post "thread_exit"                                      # finite; a thread that calls exit (SystemExit)
+      post "main_raise"                                       # finite; a thread that raises into Thread.main
+      post "trap_signal"                                      # finite; Signal.trap at runtime (sig, mode); answers the pid
     end
   end
 end

@@ -914,6 +914,15 @@ static VALUE modrb_run_app(VALUE arg) {
 
     status = NUM2INT(rb_funcall(rb_ary_entry(triple, 0), rb_intern("to_i"), 0));
 
+    /* -1 is a full hijack's answer (Action Cable's client_socket.rb:69-72,
+     * stream.rb:98-99): the app expected rack.hijack, which mod_rb doesn't
+     * provide (Stage D row C11). */
+    if (status == -1) {
+        rb_raise(rb_eRangeError,
+                 "Rack status -1: the app used rack.hijack (WebSocket), which "
+                 "mod_rb doesn't provide; run Action Cable on its own server");
+    }
+
     if (status < 100 || status > 599) {
         rb_raise(rb_eRangeError, "Rack status %d is outside 100..599", status);
     }

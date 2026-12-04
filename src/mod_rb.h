@@ -36,6 +36,38 @@ extern module AP_MODULE_DECLARE_DATA rb_module;
 #define MODRB_RESPAWN_MAX 10
 #define MODRB_RESPAWN_WINDOW_SEC 60
 
+/*
+ * Finding 33: the app ended the Ruby VM (an abort_on_exception thread, a
+ * thread's SystemExit, fatal, Thread.main.raise). RubyAppAbort restart (the
+ * default) gets a new child; past MODRB_ABORT_MAX aborts in the window the
+ * app is failed: 503 until httpd is restarted. ignore logs and goes on.
+ */
+#define MODRB_ABORT_MAX 5
+#define MODRB_ABORT_WINDOW_SEC 600
+/* worker/event: how long a child ending for the app's restart waits for
+ * its other connections before it cuts them. */
+#define MODRB_RECYCLE_WAIT_SEC 30
+
+enum { MODRB_APP_ABORT_RESTART = 0, MODRB_APP_ABORT_IGNORE };
+
+/* vm->ending */
+enum { MODRB_ENDING_NONE = 0, MODRB_ENDING_RESTART, MODRB_ENDING_FAILED };
+
+#ifdef _WIN32
+/*
+ * ap_signal_parent is exported by libhttpd but declared only in the winnt
+ * MPM's private header, so it is declared here. The enum order matches
+ * httpd's and has been stable since 2.0.
+ */
+typedef enum {
+    MODRB_SIGNAL_PARENT_SHUTDOWN,
+    MODRB_SIGNAL_PARENT_RESTART,
+    MODRB_SIGNAL_PARENT_RESTART_GRACEFUL
+} modrb_signal_parent_e;
+
+AP_DECLARE(void) ap_signal_parent(modrb_signal_parent_e type);
+#endif
+
 struct modrb_worker;
 
 /*
@@ -73,6 +105,7 @@ typedef struct {
     const char *app_dir_file; /* where RubyAppDir was set, for errors */
     int app_dir_line;
     const char *temp_dir; /* RubyTempDir, absolute; NULL: APR's temp dir */
+    int app_abort;        /* RubyAppAbort: MODRB_APP_ABORT_* */
 } modrb_srv_cfg_t;
 
 /* Request bodies up to this many bytes stay in memory; larger ones are
@@ -142,6 +175,10 @@ typedef struct {
     /* When the supervisor's current wait ends (0: no time limit), under
      * sup_mutex: a worker whose request deadline is earlier kicks it. */
     apr_time_t sup_wake_at;
+    /* Finding 33: RubyAppAbort, and MODRB_ENDING_* once the app has ended
+     * the VM (stopping is set with it). */
+    int app_abort;
+    volatile apr_uint32_t ending;
 } modrb_vm_t;
 
 /*
@@ -223,6 +260,8 @@ typedef enum {
     MODRB_REFUSE_NO_APP,     /* no app loaded */
     MODRB_REFUSE_NO_WORKERS, /* no live worker (replacement deferred) */
     MODRB_REFUSE_STOPPING,   /* the VM is stopping */
+    MODRB_REFUSE_FAILED,     /* the app aborted too often (finding 33);
+                                logged per request at debug only */
     MODRB_REFUSE_COUNT
 } modrb_refusal_t;
 
@@ -276,9 +315,18 @@ modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
                                 apr_off_t *len, apr_status_t *rv);
 const char *modrb_file_rc_text(modrb_file_rc_t rc);
 
+/* app_abort.c: the app abort counter and the child's restart (finding 33;
+ * plain C, no Ruby) */
+int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
+                            server_rec *s);
+int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s);
+int modrb_abort_failed(void);
+int modrb_abort_record(server_rec *s, int *n);
+void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild);
+
 /* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
-                    int app_kind, int threads);
+                    int app_kind, int threads, int app_abort);
 void modrb_log_versions(server_rec *s);
 
 #endif

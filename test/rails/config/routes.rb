@@ -40,5 +40,6 @@ Rails.application.routes.draw do
     get "reload_touch"                                        # forces the next reload
     post "upload", to: "uploads#upload"
     post "raw", to: "uploads#raw"
+    post "raw_fail", to: "uploads#raw_fail"                  # reads, then raises/kills/sleeps
   end
 end

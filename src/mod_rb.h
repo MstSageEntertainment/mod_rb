@@ -72,14 +72,22 @@ typedef struct {
     const char *app_dir;     /* RubyAppDir, absolute; NULL: leave it alone */
     const char *app_dir_file; /* where RubyAppDir was set, for errors */
     int app_dir_line;
+    const char *temp_dir; /* RubyTempDir, absolute; NULL: APR's temp dir */
 } modrb_srv_cfg_t;
+
+/* Request bodies up to this many bytes stay in memory; larger ones are
+ * spooled to a file in RubyTempDir. Puma's MAX_BODY (const.rb:145-148). */
+#define MODRB_INPUT_MEMORY_DEFAULT (112 * 1024)
+#define MODRB_INPUT_MEMORY_MAX (1024 * 1024 * 1024)
 
 typedef struct {
     const char *mount;
     int enabled;
-    int timeout;      /* RubyTimeout: arrival to the response's start */
+    int timeout;      /* RubyTimeout: the whole body here to the response's
+                         start */
     int idle_timeout; /* RubyIdleTimeout: longest gap once it started; -1:
                          unset (RubyTimeout's value) */
+    apr_off_t input_memory; /* RubyInputMemory; -1: unset (the default) */
 } modrb_dir_cfg_t;
 
 /*
@@ -132,12 +140,32 @@ typedef struct {
 } modrb_vm_t;
 
 /*
+ * A request body (finding 30), read whole by the handler before the request
+ * is queued: in memory up to RubyInputMemory bytes, otherwise in a spool
+ * file that is never seen by name again (unlinked at once off Windows,
+ * delete-on-close on Windows), so it goes away with its last handle, also
+ * when the process dies. Its own unmanaged pool holds both; refs (the
+ * request record, and rack.input's Ruby object once one exists) is atomic,
+ * and the last release destroys the pool, which closes the file. Written
+ * only by the handler before the request is queued, read only by the worker
+ * after it is popped (the queue orders the two).
+ */
+typedef struct {
+    apr_pool_t *own;
+    volatile apr_uint32_t refs;
+    char *mem;          /* in memory: the bytes (NULL when spooled) */
+    apr_size_t mem_cap; /* allocated for mem */
+    apr_file_t *file;   /* spooled: the file, positioned anywhere */
+    apr_off_t len;      /* the body's length */
+} modrb_input_t;
+
+/*
  * The rendezvous record for one request. It lives in its own pool, not
  * r->pool, because a handler may give up and return while its entry is
  * still queued. refs (handler + queue) is atomic, not under mutex; the last
  * release destroys own. claimed and abandoned are set under mutex: a worker
  * claims only if not abandoned, a handler abandons only if not claimed.
- * The request body stays in r->pool (pool).
+ * The request body is input, with references of its own.
  *
  * Who touches r: a worker that has claimed the request, until it commits
  * (status and headers are final, committed set under mutex); from then on
@@ -159,10 +187,9 @@ typedef struct {
     request_rec *r;
     server_rec *s;    /* r->server, usable after the commit */
     const char *what; /* "METHOD /uri" in own, for logs after the commit */
-    const char *body;
-    apr_size_t body_len;
+    modrb_input_t *input; /* the request body; released with the record */
     int status;
-    apr_time_t queued;
+    apr_time_t queued; /* the whole body was here; RubyTimeout starts */
     /* The chunk channel, all under mutex. */
     modrb_chunk_t *head;
     modrb_chunk_t *tail;
@@ -198,6 +225,13 @@ void modrb_refusals_flush_all(server_rec *s);
 void modrb_vm_drain(modrb_vm_t *vm, int status);
 modrb_req_t *modrb_req_create(request_rec *r);
 void modrb_req_release(modrb_req_t *req);
+
+/* req_queue.c: request bodies (plain C; any thread) */
+modrb_input_t *modrb_input_create(void);
+void modrb_input_retain(modrb_input_t *in);
+void modrb_input_release(modrb_input_t *in);
+apr_status_t modrb_input_read(modrb_input_t *in, apr_off_t pos, char *dst,
+                              apr_size_t n, apr_size_t *got);
 
 /* req_queue.c: the chunk channel (plain C; any thread, req->mutex inside) */
 typedef enum {

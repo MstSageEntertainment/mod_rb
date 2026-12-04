@@ -20,21 +20,30 @@ require "json"
 require "digest"
 require "optparse"
 require "stringio"
+require "socket"
 
 $stdout.sync = true
 
-opts = { server: "mod_rb", heavy: false, only: nil, timeout: 5.0, idle: 3.0 }
+opts = { server: "mod_rb", heavy: false, only: nil, timeout: 5.0, idle: 3.0,
+         input_memory: 112 * 1024, spool: nil }
 OptionParser.new do |o|
   o.on("--server NAME") { |v| opts[:server] = v }
   o.on("--heavy") { opts[:heavy] = true }
   o.on("--only REGEX") { |v| opts[:only] = Regexp.new(v) }
   o.on("--timeout SECS", Float) { |v| opts[:timeout] = v }
   o.on("--idle SECS", Float) { |v| opts[:idle] = v }
+  # RubyInputMemory of the config under test: the upload rows test its edges.
+  o.on("--input-memory BYTES", Integer) { |v| opts[:input_memory] = v }
+  # RubyTempDir, when the server runs on this machine: the failure rows then
+  # check that no spool file is left behind.
+  o.on("--spool DIR") { |v| opts[:spool] = v }
 end.parse!
 BASE = URI(ARGV.fetch(0) { abort "usage: ruby check/rows.rb BASE [options]" }.chomp("/"))
 SERVER = opts[:server]
 T = opts[:timeout]
 IDLE = opts[:idle]
+MEM = opts[:input_memory]
+SPOOL = opts[:spool]
 
 # The app's fixture content (Fixtures::LINE repeated).
 LINE = (("0123456789abcdef" * 4)[0, 63] + "\n").b
@@ -166,6 +175,55 @@ end
 
 def json_of(r) = (JSON.parse(r[:body].to_s) rescue {})
 
+# A raw HTTP/1.1 exchange over a socket, for what Net::HTTP can't do: send a
+# head promising a body and then stall, or hang up halfway. Returns the same
+# shape as exchange (status 0 if nothing came back).
+def raw_exchange(head, body: "", hang_up: false, wait: 40)
+  t0 = now
+  s = TCPSocket.new(BASE.host, BASE.port)
+  s.write(head)
+  s.write(body) unless body.empty?
+  if hang_up
+    s.close
+    return { status: 0, aborted: true, events: [], bytes: 0, total: now - t0, hung_up: true }
+  end
+  s.timeout = wait
+  data = +""
+  begin
+    loop { data << s.readpartial(65_536) }
+  rescue EOFError, Errno::ECONNRESET, Errno::ECONNABORTED, IO::TimeoutError
+  end
+  s.close
+  status = data[%r{\AHTTP/1\.\d (\d{3})}, 1].to_i
+  { status: status, aborted: false, events: [], bytes: data.bytesize, total: now - t0, framing: :close,
+    headers: {}, body: data.split("\r\n\r\n", 2)[1] }
+end
+
+# Spool files left in SPOOL (only when --spool is given).
+def spool_files = SPOOL ? Dir.children(SPOOL).grep(/\Amod_rb-/) : []
+
+# A body that arrives slowly: 64 KB pieces with a pause before each.
+class SlowBody
+  def initialize(bytes, pause) = (@data = Random.new(7).bytes(bytes); @pos = 0; @pause = pause)
+  def digest = Digest::SHA256.hexdigest(@data)
+  def size = @data.bytesize
+  def read(len = nil, buf = nil)
+    return nil if @pos >= @data.bytesize
+    piece = @data.byteslice(@pos, [len || 65_536, 65_536].min)
+    sleep @pause * piece.bytesize / 65_536.0
+    @pos += piece.bytesize
+    buf ? buf.replace(piece) : piece
+  end
+
+  # IO.copy_stream (Net::HTTP's body_stream) wants EOFError at the end.
+  def readpartial(len, buf = nil) = read(len, buf) || raise(EOFError)
+end
+
+def raw_check(r, data)
+  j = json_of(r)
+  ->(_) { (j["size"] == data.bytesize && j["sha256"] == Digest::SHA256.hexdigest(data)) || "got #{j['size'].inspect}" }
+end
+
 # Public rows ---------------------------------------------------------------
 
 prefix = BASE.path
@@ -274,6 +332,30 @@ end
   end
 end
 
+# rack.input at the edges of RubyInputMemory (memory below, a spool file
+# above), with Content-Length and chunked; the data has newlines for gets.
+[0, 1, MEM - 1, MEM, MEM + 1, 3 * MEM].each do |n|
+  [["Content-Length", false], ["chunked", true]].each do |kind, chunked|
+    next if n.zero? && chunked
+    row "input #{n} B (#{kind})" do
+      data = Random.new(n).bytes(n)
+      hdr = { "Content-Type" => "application/octet-stream" }
+      r = chunked ? exchange("post", "/raw", headers: hdr, body_stream: StringIO.new(data)) : exchange("post", "/raw", headers: hdr, body: data)
+      [r, { status: 200, check: raw_check(r, data) }]
+    end
+  end
+end
+# Every input method, on a body kept in memory and on a spooled one.
+[["memory", 1000], ["spooled", 2 << 20]].each do |where, n|
+  %w[readbuf readall gets each rewind].each do |mode|
+    row "input #{mode} (#{where})" do
+      data = Random.new(n + 1).bytes(n)
+      r = exchange("post", "/raw?mode=#{mode}", headers: { "Content-Type" => "application/octet-stream" }, body: data)
+      [r, { status: 200, check: raw_check(r, data) }]
+    end
+  end
+end
+
 # Heavy rows (internal nets only; --heavy) ---------------------------------
 
 row "heavy: slow action within RubyTimeout", heavy: true, get: "/heavy/slow?s=1", status: 200
@@ -305,6 +387,67 @@ row "heavy: raw body, chunked 50 MB", heavy: true do
   r = exchange("post", "/heavy/raw", headers: { "Content-Type" => "application/octet-stream" }, body_stream: StringIO.new(data))
   j = json_of(r)
   [r, { status: 200, check: ->(_) { (j["size"] == data.bytesize && j["sha256"] == Digest::SHA256.hexdigest(data)) || "got #{j['size']}" } }]
+end
+# Finding 30: RubyTimeout starts once the whole body is here, so an upload
+# slower than RubyTimeout still reaches a quick app (it got 503 before).
+row "heavy: upload slower than RubyTimeout", heavy: true do
+  slow = SlowBody.new(1 << 20, (T + 2) / 16.0)
+  r = exchange("post", "/heavy/raw", headers: { "Content-Type" => "application/octet-stream" }, body_stream: slow)
+  j = json_of(r)
+  [r, { status: 200, min_total: T, check: ->(_) { (j["size"] == slow.size && j["sha256"] == slow.digest) || "got #{j['size'].inspect}" } }]
+end
+# A client that promises a body and sends none: httpd's mod_reqtimeout
+# (RequestReadTimeout body=20 by default) ends it with 408; no worker is used.
+row "heavy: stalled upload (mod_reqtimeout)", heavy: true do
+  r = raw_exchange("POST #{BASE.path}/heavy/raw HTTP/1.1\r\nHost: #{BASE.host}\r\nContent-Type: application/octet-stream\r\n" \
+                   "Content-Length: 1000000\r\nConnection: close\r\n\r\n", wait: 40)
+  [r, { mod_rb: { status: 408, min_total: 19, max_total: 25 }, puma: { info: true } }]
+end
+# The failure paths: the request ends badly, and no spool file stays behind
+# (with --spool). A 1 MiB body is spooled under the default RubyInputMemory.
+spool_check = lambda do |extra = nil|
+  lambda do |r|
+    sleep 0.3
+    left = spool_files
+    next "spool files left: #{left.size}" unless left.empty?
+    extra ? extra.call(r) : true
+  end
+end
+# [name, query, Puma's expectation]: Puma has no RubyTimeout (the sleep ends
+# and the action answers) and sends nothing for a killed request thread.
+[["raise before reading", "after=0&then=raise", { status: 500 }],
+ ["raise after reading half", "after=524288&then=raise", { status: 500 }],
+ ["kill after reading half", "after=524288&then=kill", { info: true }],
+ ["RubyTimeout while reading", "after=524288&then=sleep:#{T + 3}", { status: 200 }]].each do |name, query, puma|
+  row "heavy: spooled body, #{name}", heavy: true do
+    data = Random.new(11).bytes(1 << 20)
+    r = exchange("post", "/heavy/raw_fail?#{query}", headers: { "Content-Type" => "application/octet-stream" },
+                 body: data, read_timeout: T + 15)
+    [r, { mod_rb: { status: 500, check: spool_check.call }, puma: puma }]
+  end
+end
+row "heavy: spooled body, the file exists only during the request", heavy: true do
+  data = Random.new(12).bytes(1 << 20)
+  seen = nil
+  t = Thread.new do
+    exchange("post", "/heavy/raw_fail?after=0&then=sleep:2", headers: { "Content-Type" => "application/octet-stream" },
+             body: data, read_timeout: 20)
+  end
+  sleep 1.0
+  seen = spool_files.size
+  r = t.value
+  # Windows: delete-on-close, so the file is visible while open; elsewhere it
+  # is unlinked at once and never visible.
+  want_seen = Gem.win_platform? ? 1 : 0
+  # sleep:2 is within RubyTimeout, so the action answers after it.
+  [r, { status: 200, check: spool_check.call(->(_) { !SPOOL || seen == want_seen || "seen #{seen} during the request (want #{want_seen})" }) }]
+end
+row "heavy: client hangs up halfway through a spooled upload", heavy: true do
+  r = raw_exchange("POST #{BASE.path}/heavy/raw HTTP/1.1\r\nHost: #{BASE.host}\r\nContent-Type: application/octet-stream\r\n" \
+                   "Content-Length: 2000000\r\n\r\n", body: Random.new(13).bytes(1_000_000), hang_up: true)
+  sleep 0.5
+  left = spool_files
+  [r, { aborted: true, status: 0, check: ->(_) { left.empty? || "spool files left: #{left.size}" } }]
 end
 row "heavy: after the kill, the app still answers", heavy: true, get: "/", status: 200
 # Live + kill (HeavyStreamController#live_kill): the body's stream is never

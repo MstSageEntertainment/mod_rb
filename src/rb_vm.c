@@ -443,8 +443,10 @@ static VALUE modrb_load_app(VALUE arg) {
 }
 
 /*
- * The libraries the request path needs: StringIO for rack.input, Timeout for
- * ModRb::Timeout's superclass (the deadlines, step 5a). Required only after
+ * The libraries the request path needs: Timeout for ModRb::Timeout's
+ * superclass (the deadlines, step 5a), and StringIO, which rack.input used
+ * until finding 30 (ModRb::Input now) and which apps still expect to find
+ * loaded, so it stays. Required only after
  * the app has loaded, so they resolve inside the app's bundle (finding 21):
  * a Ruby-file app runs
  * bundler/setup inside its own load, and requiring them earlier activated
@@ -830,6 +832,7 @@ static VALUE modrb_worker_loop(VALUE arg) {
         ctx.req = req;
         ctx.dl = &w->dl;
         ctx.app = modrb_app;
+        ctx.input = Qnil;
         ctx.close_err = Qnil;
         ctx.committed = 0;
         ctx.client_gone = 0;

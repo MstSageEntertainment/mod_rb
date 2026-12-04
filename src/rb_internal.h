@@ -19,6 +19,7 @@
 #include <ruby.h>
 #include <ruby/version.h>
 #include <ruby/thread.h>
+#include <ruby/encoding.h>
 
 #define APR_IOVEC_DEFINED 1
 
@@ -29,7 +30,8 @@
 
 /*
  * A worker's request deadline (step 5a), in place of Timeout.timeout: before
- * the commit it is arrival + RubyTimeout, after it now + RubyIdleTimeout,
+ * the commit it is req->queued (the whole body read, finding 30) +
+ * RubyTimeout, after it now + RubyIdleTimeout,
  * moved on by every chunk (and stopped while the worker waits for a slow
  * client, which httpd's Timeout bounds). The supervisor (VM thread) waits
  * for the earliest deadline and raises ModRb::Timeout into a worker whose
@@ -58,6 +60,7 @@ typedef struct {
     modrb_deadline_t *dl;
     VALUE app;
     VALUE env;
+    VALUE input;     /* rack.input (ModRb::Input), closed when the call ends */
     VALUE body;      /* Qundef until the app has returned a body */
     VALUE close_err; /* close's error while another was in flight, or Qnil */
     int status;      /* the app's status, once validated */

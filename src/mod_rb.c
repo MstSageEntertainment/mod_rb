@@ -21,6 +21,7 @@ static void *modrb_create_dir_cfg(apr_pool_t *p, char *dir) {
     cfg->enabled = -1;
     cfg->timeout = -1;
     cfg->idle_timeout = -1;
+    cfg->input_memory = -1;
 
     return cfg;
 }
@@ -35,6 +36,8 @@ static void *modrb_merge_dir_cfg(apr_pool_t *p, void *basev, void *addv) {
     merged->timeout = add->timeout >= 0 ? add->timeout : base->timeout;
     merged->idle_timeout =
         add->idle_timeout >= 0 ? add->idle_timeout : base->idle_timeout;
+    merged->input_memory =
+        add->input_memory >= 0 ? add->input_memory : base->input_memory;
 
     return merged;
 }
@@ -167,6 +170,27 @@ static const char *modrb_set_idle_timeout(cmd_parms *cmd, void *dcfg,
     }
 
     cfg->idle_timeout = (int)n;
+
+    return NULL;
+}
+
+/* RubyInputMemory <bytes>: the largest request body kept in memory; larger
+ * ones are spooled to RubyTempDir (finding 30). 0: spool every body. */
+static const char *modrb_set_input_memory(cmd_parms *cmd, void *dcfg,
+                                          const char *arg) {
+    modrb_dir_cfg_t *cfg = dcfg;
+    char *end;
+    apr_off_t n;
+
+    if (apr_strtoff(&n, arg, &end, 10) != APR_SUCCESS || *end != '\0' ||
+        n < 0 || n > MODRB_INPUT_MEMORY_MAX) {
+        return apr_psprintf(cmd->pool,
+                            "RubyInputMemory: expected a number of bytes from "
+                            "0 to %d",
+                            MODRB_INPUT_MEMORY_MAX);
+    }
+
+    cfg->input_memory = n;
 
     return NULL;
 }
@@ -378,12 +402,58 @@ static const char *modrb_set_app_dir(cmd_parms *cmd, void *dummy,
     return NULL;
 }
 
+/*
+ * RubyTempDir <dir>: where request bodies over RubyInputMemory are spooled
+ * (finding 30). Server config only: one directory for the child. It must
+ * exist and be a directory when the config is read. On Windows the files
+ * inherit this directory's ACL, so it should be one only the service's
+ * account can read; off Windows they are created 0600 and unlinked at once.
+ */
+static const char *modrb_set_temp_dir(cmd_parms *cmd, void *dummy,
+                                      const char *arg) {
+    modrb_srv_cfg_t *cfg;
+    apr_finfo_t finfo;
+    apr_status_t rv;
+    const char *dir;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+
+    if (cfg->temp_dir != NULL) {
+        return "RubyTempDir: already set";
+    }
+
+    dir = ap_server_root_relative(cmd->pool, arg);
+    if (dir == NULL) {
+        return apr_pstrcat(cmd->pool, "RubyTempDir: invalid path ", arg, NULL);
+    }
+
+    rv = apr_stat(&finfo, dir, APR_FINFO_TYPE, cmd->temp_pool);
+    if (rv != APR_SUCCESS) {
+        return apr_psprintf(cmd->pool, "RubyTempDir: %s does not exist (%pm)",
+                            dir, &rv);
+    }
+
+    if (finfo.filetype != APR_DIR) {
+        return apr_psprintf(cmd->pool, "RubyTempDir: %s is not a directory",
+                            dir);
+    }
+
+    cfg->temp_dir = dir;
+
+    return NULL;
+}
+
 static const command_rec modrb_cmds[] = {
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
     AP_INIT_TAKE1("RubyTimeout", modrb_set_timeout, NULL, ACCESS_CONF,
-                  "Seconds from a request's arrival to the start of its "
-                  "response, 0 to disable"),
+                  "Seconds from the end of a request's body to the start of "
+                  "its response, 0 to disable"),
     AP_INIT_TAKE1("RubyIdleTimeout", modrb_set_idle_timeout, NULL, ACCESS_CONF,
                   "Seconds the application may go without producing more of "
                   "a started response (default RubyTimeout), 0 to disable"),
@@ -400,6 +470,12 @@ static const command_rec modrb_cmds[] = {
     AP_INIT_TAKE1("RubyAppDir", modrb_set_app_dir, NULL, RSRC_CONF,
                   "Working directory for the child process running the Ruby "
                   "app (absolute, or relative to ServerRoot)"),
+    AP_INIT_TAKE1("RubyTempDir", modrb_set_temp_dir, NULL, RSRC_CONF,
+                  "Directory for request bodies larger than RubyInputMemory "
+                  "(absolute, or relative to ServerRoot)"),
+    AP_INIT_TAKE1("RubyInputMemory", modrb_set_input_memory, NULL, ACCESS_CONF,
+                  "Largest request body kept in memory, in bytes; larger "
+                  "ones go to a file in RubyTempDir (0: always)"),
     {NULL}};
 
 /*
@@ -624,6 +700,83 @@ static void modrb_tramp_install(server_rec *s) {
 }
 #endif /* ifndef _WIN32 */
 
+/*
+ * Spooling request bodies (finding 30). The directory is resolved once per
+ * child (modrb_temp_dir_init); NULL means spooling is unavailable, and a body
+ * over RubyInputMemory then gets 500.
+ */
+static const char *modrb_temp_dir = NULL;
+
+/*
+ * A new spool file in dir, open for reading and writing, that nobody can
+ * open by name afterwards and that goes away with its last handle: on
+ * Windows apr_file_mktemp goes through apr_file_open (no mkstemp there), and
+ * APR_FOPEN_DELONCLOSE becomes FILE_FLAG_DELETE_ON_CLOSE (apr 1.7 file_io/
+ * win32/open.c:371-372), which the OS honours also when the process dies;
+ * the file inherits dir's ACL. Elsewhere mkstemp creates it 0600 and it is
+ * unlinked at once, as Puma does (client.rb:609-614).
+ */
+static apr_status_t modrb_spool_create(apr_pool_t *p, const char *dir,
+                                       apr_file_t **f) {
+    char *tmpl = apr_pstrcat(p, dir, "/mod_rb-XXXXXX", NULL);
+    apr_int32_t flags = APR_FOPEN_CREATE | APR_FOPEN_READ | APR_FOPEN_WRITE |
+                        APR_FOPEN_EXCL | APR_FOPEN_BINARY;
+    apr_status_t rv;
+
+#ifdef _WIN32
+    flags |= APR_FOPEN_DELONCLOSE;
+#endif
+
+    rv = apr_file_mktemp(f, tmpl, flags, p);
+
+#ifndef _WIN32
+    if (rv == APR_SUCCESS) {
+        rv = apr_file_remove(tmpl, p);
+        if (rv != APR_SUCCESS) {
+            apr_file_close(*f);
+        }
+    }
+#endif
+
+    return rv;
+}
+
+static void modrb_temp_dir_init(apr_pool_t *p, server_rec *s,
+                                const modrb_srv_cfg_t *cfg) {
+    const char *dir = cfg->temp_dir;
+    apr_file_t *f;
+    apr_status_t rv;
+
+    if (dir == NULL) {
+        rv = apr_temp_dir_get(&dir, p);
+        if (rv != APR_SUCCESS) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                         "mod_rb: no temporary directory found (set "
+                         "RubyTempDir); request bodies over RubyInputMemory "
+                         "will get 500");
+            return;
+        }
+    }
+
+    rv = modrb_spool_create(p, dir, &f);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                     "mod_rb: cannot create files in %s%s; request bodies "
+                     "over RubyInputMemory will get 500",
+                     dir, cfg->temp_dir != NULL ? " (RubyTempDir)" : "");
+        return;
+    }
+
+    apr_file_close(f);
+    modrb_temp_dir = dir;
+
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                 "mod_rb: large request bodies are spooled to %s%s", dir,
+                 cfg->temp_dir != NULL ? " (RubyTempDir)"
+                                       : " (the process's temporary "
+                                         "directory; no RubyTempDir)");
+}
+
 static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
     const char *app_path = cfg->app_path;
@@ -649,50 +802,204 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
         app_path = NULL;
     }
 
+    /* After RubyEnv (TMP, TEMP and TMPDIR may come from it). */
+    modrb_temp_dir_init(p, s, cfg);
+
     modrb_vm_start(p, s, app_path, cfg->app_kind, cfg->threads);
 }
 
-static int modrb_read_body(request_rec *r, const char **body, apr_size_t *len) {
-    apr_bucket_brigade *bb;
-    apr_bucket_brigade *all;
+/* How much one ap_get_brigade call asks for while reading a request body. */
+#define MODRB_READ_BYTES (64 * 1024)
+
+/*
+ * A read of the request body failed. httpd's own input filter has already
+ * answered and logged what it detected itself (LimitRequestBody: 413 and
+ * AH01588/AH01591 at info), and returns AP_FILTER_ERROR, which is passed on
+ * untouched; anything else is mapped as httpd maps it. A timed-out read
+ * (mod_reqtimeout's RequestReadTimeout, AH01382) is 408: on Windows it comes
+ * back as the socket's own WSAETIMEDOUT (OS 10060), which
+ * ap_map_http_request_error's exact APR_TIMEUP/APR_ETIMEDOUT cases miss
+ * (http_filters.c:1595-1615) and would turn into 400, so APR's
+ * APR_STATUS_IS_* tests, which know the Windows codes, come first. Both are
+ * the client's doing: info, not error.
+ */
+static int modrb_read_failed(request_rec *r, apr_status_t rv) {
+    int status = APR_STATUS_IS_TIMEUP(rv) || APR_STATUS_IS_ETIMEDOUT(rv)
+                     ? HTTP_REQUEST_TIME_OUT
+                     : ap_map_http_request_error(rv, HTTP_BAD_REQUEST);
+
+    if (status != AP_FILTER_ERROR) {
+        ap_log_rerror(APLOG_MARK, APLOG_INFO, rv, r,
+                      status == HTTP_REQUEST_TIME_OUT
+                          ? "mod_rb: the request body did not arrive in time"
+                          : "mod_rb: could not read the request body (client "
+                            "gone?)");
+    }
+
+    return status;
+}
+
+/* From memory to a spool file, once the body outgrows RubyInputMemory. */
+static int modrb_spool_start(request_rec *r, modrb_input_t *in) {
     apr_status_t rv;
-    char *data;
-    int seen_eos = 0;
 
-    bb = apr_brigade_create(r->pool, r->connection->bucket_alloc);
-    all = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+    if (modrb_temp_dir == NULL) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                      "mod_rb: the request body is larger than "
+                      "RubyInputMemory and no spool directory is usable "
+                      "(see the startup lines)");
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
 
-    while (!seen_eos) {
-        apr_bucket *b;
+    rv = modrb_spool_create(in->own, modrb_temp_dir, &in->file);
+    if (rv == APR_SUCCESS && in->len > 0) {
+        rv = apr_file_write_full(in->file, in->mem, (apr_size_t)in->len, NULL);
+    }
 
-        rv = ap_get_brigade(r->input_filters, bb, AP_MODE_READBYTES,
-                            APR_BLOCK_READ, 8192);
+    if (rv != APR_SUCCESS) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
+                      "mod_rb: could not spool the request body to %s",
+                      modrb_temp_dir);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
 
+    in->mem = NULL; /* its bytes stay in in->own: at most RubyInputMemory */
+    return OK;
+}
+
+/* Append n bytes of body: to memory while it fits in limit, else to the
+ * spool file. Memory grows by doubling, so a body of unknown length costs
+ * at most twice the limit before it is spooled. */
+static int modrb_input_append(request_rec *r, modrb_input_t *in,
+                              apr_off_t limit, const char *data, apr_size_t n) {
+    apr_status_t rv;
+
+    if (in->file == NULL && in->len + (apr_off_t)n > limit) {
+        int rc = modrb_spool_start(r, in);
+
+        if (rc != OK) {
+            return rc;
+        }
+    }
+
+    if (in->file != NULL) {
+        rv = apr_file_write_full(in->file, data, n, NULL);
         if (rv != APR_SUCCESS) {
             ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
-                          "mod_rb: error reading request body");
-            return HTTP_BAD_REQUEST;
+                          "mod_rb: could not spool the request body to %s",
+                          modrb_temp_dir);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    } else {
+        apr_size_t need = (apr_size_t)in->len + n;
+
+        if (need > in->mem_cap) {
+            apr_size_t cap = in->mem_cap * 2;
+            char *mem;
+
+            if (cap < need) {
+                cap = need < 8192 ? 8192 : need;
+            }
+            if ((apr_off_t)cap > limit) {
+                cap = (apr_size_t)limit;
+            }
+
+            mem = apr_palloc(in->own, cap);
+            if (in->len > 0) {
+                memcpy(mem, in->mem, (apr_size_t)in->len);
+            }
+            in->mem = mem;
+            in->mem_cap = cap;
+        }
+
+        memcpy(in->mem + in->len, data, n);
+    }
+
+    in->len += (apr_off_t)n;
+
+    return OK;
+}
+
+/*
+ * Read the whole request body before the request is queued (finding 30):
+ * up to limit bytes into memory, anything larger into a spool file (from the
+ * start when Content-Length says so), so neither an upload's size nor its
+ * pace reaches the Ruby side. Each brigade is written out and emptied
+ * before the next is read, so memory stays at one read's worth. Slow or
+ * stalled clients are bounded by httpd: mod_reqtimeout (RequestReadTimeout)
+ * and Timeout per read; sizes by LimitRequestBody.
+ */
+static int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in) {
+    apr_bucket_brigade *bb;
+    const char *cl = apr_table_get(r->headers_in, "Content-Length");
+    int seen_eos = 0;
+    int rc = OK;
+
+    if (cl != NULL) {
+        apr_off_t clen;
+        char *end;
+
+        /* HTTP_IN has already refused an invalid one. */
+        if (apr_strtoff(&clen, cl, &end, 10) == APR_SUCCESS && *end == '\0') {
+            if (clen > limit) {
+                rc = modrb_spool_start(r, in);
+                if (rc != OK) {
+                    return rc;
+                }
+            } else if (clen > 0) {
+                in->mem = apr_palloc(in->own, (apr_size_t)clen);
+                in->mem_cap = (apr_size_t)clen;
+            }
+        }
+    }
+
+    bb = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+
+    while (!seen_eos && rc == OK) {
+        apr_bucket *b;
+        apr_status_t rv;
+
+        rv = ap_get_brigade(r->input_filters, bb, AP_MODE_READBYTES,
+                            APR_BLOCK_READ, MODRB_READ_BYTES);
+        if (rv != APR_SUCCESS) {
+            rc = modrb_read_failed(r, rv);
+            break;
         }
 
         for (b = APR_BRIGADE_FIRST(bb); b != APR_BRIGADE_SENTINEL(bb);
              b = APR_BUCKET_NEXT(b)) {
+            const char *data;
+            apr_size_t n;
+
             if (APR_BUCKET_IS_EOS(b)) {
                 seen_eos = 1;
                 break;
             }
+
+            if (APR_BUCKET_IS_METADATA(b)) {
+                continue;
+            }
+
+            rv = apr_bucket_read(b, &data, &n, APR_BLOCK_READ);
+            if (rv != APR_SUCCESS) {
+                rc = modrb_read_failed(r, rv);
+                break;
+            }
+
+            if (n > 0) {
+                rc = modrb_input_append(r, in, limit, data, n);
+                if (rc != OK) {
+                    break;
+                }
+            }
         }
 
-        APR_BRIGADE_CONCAT(all, bb);
+        apr_brigade_cleanup(bb);
     }
 
-    rv = apr_brigade_pflatten(all, &data, len, r->pool);
+    apr_brigade_destroy(bb);
 
-    if (rv != APR_SUCCESS) {
-        return HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    *body = data;
-    return OK;
+    return rc;
 }
 
 /* A heap bucket's free function: data is a chunk's data[] (modrb_chunk_t),
@@ -849,14 +1156,26 @@ static int modrb_handler(request_rec *r) {
     }
 
     {
-        int rc = modrb_read_body(r, &req->body, &req->body_len);
+        apr_off_t limit = dcfg->input_memory >= 0 ? dcfg->input_memory
+                                                  : MODRB_INPUT_MEMORY_DEFAULT;
+        int rc;
+
+        req->input = modrb_input_create();
+        rc = req->input != NULL ? modrb_read_body(r, limit, req->input)
+                                : HTTP_INTERNAL_SERVER_ERROR;
 
         if (rc != OK) {
+            /* Both references: the body (and any spool file) goes now. */
             modrb_req_release(req); /* the queue's reference, never used */
             modrb_req_release(req);
             return rc;
         }
     }
+
+    /* RubyTimeout starts now that the whole body is here (finding 30): it
+     * measures the app, not the upload, which httpd bounds itself. A request
+     * requeued after its worker died keeps this time. */
+    req->queued = apr_time_now();
 
     rv = modrb_vm_submit(req, &why);
     if (rv != APR_SUCCESS) {
@@ -874,7 +1193,7 @@ static int modrb_handler(request_rec *r) {
         return HTTP_SERVICE_UNAVAILABLE;
     }
 
-    /* The same budget modrb_call_app applies, counted from arrival. */
+    /* The same budget modrb_call_app applies, counted from req->queued. */
     secs = dcfg->timeout >= 0 ? dcfg->timeout : MODRB_TIMEOUT_DEFAULT;
     if (secs > 0) {
         deadline = req->queued + apr_time_from_sec(secs);

@@ -298,6 +298,311 @@ static VALUE modrb_errors_puts(int argc, VALUE *argv, VALUE self) {
 
 static VALUE modrb_errors_flush(VALUE self) { return self; }
 
+/*
+ * rack.input (finding 30): ModRb::Input reads the body the handler stored
+ * (modrb_input_t), from memory or from the spool file, without ever making a
+ * whole copy of its own: each read returns only what was asked for. The
+ * rules are rack 3.2.9's (SPEC.rdoc:145-156): binary, ASCII-8BIT strings;
+ * gets, each and read (IO#read's rules for length and buffer); close says
+ * the rest is not needed. rewind is not required by Rack 3 but kept, because
+ * Rails 8.1 calls it when present (actionpack request.rb:527-532).
+ *
+ * The object holds a reference on the body. close drops it (modrb_call_app
+ * closes the input when the call ends, on every path), and so does the GC
+ * if close never ran; later calls raise IOError, as on a closed IO.
+ */
+#define MODRB_INPUT_PIECE (1024 * 1024) /* the most read without the GVL */
+#define MODRB_INPUT_LINE (8 * 1024)     /* what gets looks at, at a time */
+
+typedef struct {
+    modrb_input_t *in; /* NULL once closed */
+    apr_off_t pos;
+    char *scratch; /* MODRB_INPUT_PIECE for spool reads, malloc'd on use */
+} modrb_input_obj_t;
+
+static VALUE modrb_input_class;
+
+/* C only (the GC may call it anywhere): drops the reference if still held. */
+static void modrb_input_obj_free(void *p) {
+    modrb_input_obj_t *o = p;
+
+    if (o->in != NULL) {
+        modrb_input_release(o->in);
+    }
+
+    free(o->scratch);
+    ruby_xfree(o);
+}
+
+static size_t modrb_input_obj_memsize(const void *p) {
+    const modrb_input_obj_t *o = p;
+
+    return sizeof(*o) + (o->scratch != NULL ? MODRB_INPUT_PIECE : 0);
+}
+
+static const rb_data_type_t modrb_input_type = {
+    "mod_rb/input",
+    {NULL, modrb_input_obj_free, modrb_input_obj_memsize},
+    NULL,
+    NULL,
+    RUBY_TYPED_FREE_IMMEDIATELY,
+};
+
+static modrb_input_obj_t *modrb_input_get(VALUE self) {
+    modrb_input_obj_t *o;
+
+    TypedData_Get_Struct(self, modrb_input_obj_t, &modrb_input_type, o);
+
+    return o;
+}
+
+static modrb_input_obj_t *modrb_input_open(VALUE self) {
+    modrb_input_obj_t *o = modrb_input_get(self);
+
+    if (o->in == NULL) {
+        rb_raise(rb_eIOError, "closed stream");
+    }
+
+    return o;
+}
+
+typedef struct {
+    modrb_input_t *in;
+    apr_off_t pos;
+    char *dst;
+    apr_size_t n;
+    apr_size_t got;
+    apr_status_t rv;
+} modrb_input_read_t;
+
+static void *modrb_input_read_nogvl(void *p) {
+    modrb_input_read_t *a = p;
+
+    a->rv = modrb_input_read(a->in, a->pos, a->dst, a->n, &a->got);
+
+    return NULL;
+}
+
+/*
+ * Up to n bytes (at most MODRB_INPUT_PIECE) from the current position,
+ * appended to str; with line set, only up to and including the first "\n",
+ * and *found says whether there was one. Returns how many bytes were taken
+ * (0 at the end). A spool file is read without the GVL, holding a reference
+ * of its own, so a close on another thread meanwhile can't free it; the
+ * next piece then raises IOError.
+ */
+static apr_size_t modrb_input_piece(modrb_input_obj_t *o, VALUE str,
+                                    apr_size_t n, int line, int *found) {
+    modrb_input_t *in = o->in;
+    const char *src;
+    apr_size_t avail;
+    apr_size_t take;
+
+    if (in == NULL) {
+        rb_raise(rb_eIOError, "closed stream");
+    }
+
+    if (o->pos >= in->len) {
+        return 0;
+    }
+
+    if ((apr_off_t)n > in->len - o->pos) {
+        n = (apr_size_t)(in->len - o->pos);
+    }
+
+    if (in->file == NULL) {
+        src = in->mem + o->pos;
+        avail = n;
+    } else {
+        modrb_input_read_t a;
+
+        if (o->scratch == NULL) {
+            o->scratch = malloc(MODRB_INPUT_PIECE);
+            if (o->scratch == NULL) {
+                rb_memerror();
+            }
+        }
+
+        a.in = in;
+        a.pos = o->pos;
+        a.dst = o->scratch;
+        a.n = n;
+        a.got = 0;
+        a.rv = APR_SUCCESS;
+
+        modrb_input_retain(in);
+        rb_thread_call_without_gvl(modrb_input_read_nogvl, &a, NULL, NULL);
+        modrb_input_release(in);
+
+        if (a.rv != APR_SUCCESS || a.got == 0) {
+            char err[120];
+
+            rb_raise(rb_eIOError, "reading the spooled request body: %s",
+                     apr_strerror(a.rv != APR_SUCCESS ? a.rv : APR_EOF, err,
+                                  sizeof(err)));
+        }
+
+        src = o->scratch;
+        avail = a.got;
+    }
+
+    take = avail;
+
+    if (line) {
+        const char *nl = memchr(src, '\n', avail);
+
+        *found = nl != NULL;
+        if (nl != NULL) {
+            take = (apr_size_t)(nl - src) + 1;
+        }
+    }
+
+    rb_str_cat(str, src, (long)take);
+    o->pos += (apr_off_t)take;
+
+    return take;
+}
+
+/* want bytes (or fewer at the end) appended to str. */
+static void modrb_input_fill(modrb_input_obj_t *o, VALUE str, apr_off_t want) {
+    while (want > 0) {
+        apr_size_t n =
+            want > MODRB_INPUT_PIECE ? MODRB_INPUT_PIECE : (apr_size_t)want;
+        apr_size_t got = modrb_input_piece(o, str, n, 0, NULL);
+
+        if (got == 0) {
+            break;
+        }
+
+        want -= (apr_off_t)got;
+    }
+}
+
+/* read([length, [buffer]]), as IO#read (SPEC.rdoc:149-154). */
+static VALUE modrb_input_read_m(int argc, VALUE *argv, VALUE self) {
+    modrb_input_obj_t *o = modrb_input_open(self);
+    VALUE vlen;
+    VALUE buf;
+    VALUE str;
+    apr_off_t left = o->in->len - o->pos;
+    apr_off_t want;
+
+    rb_scan_args(argc, argv, "02", &vlen, &buf);
+
+    if (left < 0) {
+        left = 0;
+    }
+
+    if (NIL_P(vlen)) {
+        want = left;
+    } else {
+        long len = NUM2LONG(vlen);
+
+        if (len < 0) {
+            rb_raise(rb_eArgError, "negative length %ld given", len);
+        }
+
+        want = (apr_off_t)len < left ? (apr_off_t)len : left;
+    }
+
+    if (want > LONG_MAX) {
+        rb_raise(rb_eRangeError,
+                 "request body too large to read at once (%lld bytes); read "
+                 "it in pieces",
+                 (long long)want);
+    }
+
+    if (!NIL_P(buf)) {
+        StringValue(buf);
+        rb_str_modify(buf);
+        rb_str_set_len(buf, 0);
+        rb_enc_associate_index(buf, rb_ascii8bit_encindex());
+        str = buf;
+    } else {
+        str = rb_str_buf_new((long)want);
+    }
+
+    /* A length at the end: nil (the buffer emptied); read(0): "". */
+    if (!NIL_P(vlen) && want == 0 && NUM2LONG(vlen) > 0) {
+        return Qnil;
+    }
+
+    modrb_input_fill(o, str, want);
+
+    return str;
+}
+
+/* gets: the next line, "\n" included, or the rest; nil at the end. */
+static VALUE modrb_input_gets(VALUE self) {
+    modrb_input_obj_t *o = modrb_input_open(self);
+    VALUE str;
+
+    if (o->pos >= o->in->len) {
+        return Qnil;
+    }
+
+    str = rb_str_buf_new(0);
+
+    for (;;) {
+        int found = 0;
+
+        if (modrb_input_piece(o, str, MODRB_INPUT_LINE, 1, &found) == 0 ||
+            found) {
+            break;
+        }
+    }
+
+    return str;
+}
+
+static VALUE modrb_input_each(VALUE self) {
+    VALUE line;
+
+    while (!NIL_P(line = modrb_input_gets(self))) {
+        rb_yield(line);
+    }
+
+    return self;
+}
+
+/* close: idempotent, never raises (SPEC.rdoc:156). */
+static VALUE modrb_input_close(VALUE self) {
+    modrb_input_obj_t *o = modrb_input_get(self);
+    modrb_input_t *in = o->in;
+
+    if (in != NULL) {
+        o->in = NULL;
+        modrb_input_release(in);
+    }
+
+    return Qnil;
+}
+
+static VALUE modrb_input_rewind(VALUE self) {
+    modrb_input_open(self)->pos = 0;
+
+    return INT2FIX(0);
+}
+
+static VALUE modrb_input_binmode_p(VALUE self) { return Qtrue; }
+
+static VALUE modrb_input_external_encoding(VALUE self) {
+    return rb_enc_from_encoding(rb_ascii8bit_encoding());
+}
+
+/* A new rack.input holding a reference on in. Nothing between taking the
+ * reference and storing it can raise. */
+static VALUE modrb_input_new(modrb_input_t *in) {
+    modrb_input_obj_t *o;
+    VALUE obj = TypedData_Make_Struct(modrb_input_class, modrb_input_obj_t,
+                                      &modrb_input_type, o);
+
+    o->in = in;
+    modrb_input_retain(in);
+
+    return obj;
+}
+
 void modrb_rack_init(void) {
     VALUE mod = rb_define_module("ModRb");
 
@@ -308,6 +613,19 @@ void modrb_rack_init(void) {
     rb_define_method(modrb_errors_class, "puts", modrb_errors_puts, -1);
     rb_define_method(modrb_errors_class, "flush", modrb_errors_flush, 0);
     rb_gc_register_address(&modrb_errors_class);
+
+    modrb_input_class = rb_define_class_under(mod, "Input", rb_cObject);
+
+    rb_undef_alloc_func(modrb_input_class);
+    rb_define_method(modrb_input_class, "read", modrb_input_read_m, -1);
+    rb_define_method(modrb_input_class, "gets", modrb_input_gets, 0);
+    rb_define_method(modrb_input_class, "each", modrb_input_each, 0);
+    rb_define_method(modrb_input_class, "close", modrb_input_close, 0);
+    rb_define_method(modrb_input_class, "rewind", modrb_input_rewind, 0);
+    rb_define_method(modrb_input_class, "binmode?", modrb_input_binmode_p, 0);
+    rb_define_method(modrb_input_class, "external_encoding",
+                     modrb_input_external_encoding, 0);
+    rb_gc_register_address(&modrb_input_class);
 }
 
 /*
@@ -527,13 +845,8 @@ static VALUE modrb_run_armed(VALUE arg) {
     return rb_ensure(modrb_run_app, arg, modrb_disarm, arg);
 }
 
-/*
- * One request. Returns Qtrue once the body has ended (the response may
- * still be on its way to the client); raises on any failure. Whether a
- * failure is a clean 500 or a truncated response depends on ctx->committed,
- * which the worker reads afterwards.
- */
-VALUE modrb_call_app(VALUE arg) {
+/* The env, the budget check and the call; inside modrb_call_app's ensure. */
+static VALUE modrb_call_app_body(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
     request_rec *r = ctx->req->r;
     VALUE env = rb_hash_new();
@@ -554,11 +867,7 @@ VALUE modrb_call_app(VALUE arg) {
     rb_hash_aset(env, rb_str_new_cstr("rack.errors"),
                  TypedData_Wrap_Struct(modrb_errors_class, &modrb_errors_type,
                                        ctx->req));
-    rb_hash_aset(env, rb_str_new_cstr("rack.input"),
-                 rb_funcall(rb_const_get(rb_cObject, rb_intern("StringIO")),
-                            rb_intern("new"), 1,
-                            rb_str_new(ctx->req->body ? ctx->req->body : "",
-                                       ctx->req->body_len)));
+    rb_hash_aset(env, rb_str_new_cstr("rack.input"), ctx->input);
 
     {
         modrb_dir_cfg_t *dcfg =
@@ -595,7 +904,7 @@ VALUE modrb_call_app(VALUE arg) {
     ctx->client_gone = 0;
     ctx->sent = 0;
 
-    /* RubyTimeout counts from arrival to the commit. */
+    /* RubyTimeout counts from the end of the request body to the commit. */
     modrb_deadline_set(
         ctx->vm, ctx->dl,
         secs > 0 ? ctx->req->queued + apr_time_from_sec(secs) : 0, 0, secs);
@@ -603,4 +912,31 @@ VALUE modrb_call_app(VALUE arg) {
     rb_ensure(modrb_run_armed, (VALUE)ctx, modrb_close_body, (VALUE)ctx);
 
     return Qtrue;
+}
+
+/* rb_ensure's ensure function: rack.input is closed when the call ends, on
+ * every path (a kill unwinding included), after the body's close; the
+ * spool file goes with the last reference (finding 30). C only. */
+static VALUE modrb_close_input(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+
+    modrb_input_close(ctx->input);
+
+    return Qnil;
+}
+
+/*
+ * One request. Returns Qtrue once the body has ended (the response may
+ * still be on its way to the client); raises on any failure. Whether a
+ * failure is a clean 500 or a truncated response depends on ctx->committed,
+ * which the worker reads afterwards. rack.input exists before anything can
+ * raise, and its ensure covers the rest (the budget check included).
+ */
+VALUE modrb_call_app(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+
+    /* Like env, held by ctx on this worker's machine stack (see below). */
+    ctx->input = modrb_input_new(ctx->req->input);
+
+    return rb_ensure(modrb_call_app_body, arg, modrb_close_input, arg);
 }

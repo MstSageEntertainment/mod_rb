@@ -194,7 +194,8 @@ modrb_req_t *modrb_req_create(request_rec *r) {
     /* Escaped: it goes into error-log lines after the commit. */
     req->what =
         ap_escape_logitem(own, apr_pstrcat(own, r->method, " ", r->uri, NULL));
-    req->queued = apr_time_now();
+    /* queued is set by the handler once the body has been read: RubyTimeout
+     * measures the app, not the upload (finding 30). */
     apr_atomic_set32(&req->refs, 2);
 
     if (apr_thread_mutex_create(&req->mutex, APR_THREAD_MUTEX_DEFAULT, own) !=
@@ -215,9 +216,79 @@ modrb_req_t *modrb_req_create(request_rec *r) {
  */
 void modrb_req_release(modrb_req_t *req) {
     if (apr_atomic_dec32(&req->refs) == 0) {
+        if (req->input != NULL) {
+            modrb_input_release(req->input);
+        }
         modrb_chan_free(req->head);
         apr_pool_destroy(req->own);
     }
+}
+
+/*
+ * Request bodies (finding 30). An unmanaged pool, like the record's, because
+ * the last reference may be dropped on any thread: the handler's, a worker's,
+ * or wherever Ruby's GC frees rack.input's object.
+ */
+modrb_input_t *modrb_input_create(void) {
+    apr_pool_t *own;
+    modrb_input_t *in;
+
+    if (apr_pool_create_unmanaged_ex(&own, NULL, NULL) != APR_SUCCESS) {
+        return NULL;
+    }
+
+    in = apr_pcalloc(own, sizeof(*in));
+    in->own = own;
+    apr_atomic_set32(&in->refs, 1);
+
+    return in;
+}
+
+void modrb_input_retain(modrb_input_t *in) { apr_atomic_inc32(&in->refs); }
+
+/* The last release destroys the pool, and with it closes the spool file,
+ * which then disappears (see modrb_input_t). */
+void modrb_input_release(modrb_input_t *in) {
+    if (apr_atomic_dec32(&in->refs) == 0) {
+        apr_pool_destroy(in->own);
+    }
+}
+
+/*
+ * Up to n bytes of the body from pos into dst; *got says how many (0 at the
+ * end). Plain C, no Ruby: the worker calls it without the GVL for a spooled
+ * body. Seeks before every read, so callers need not track the file's
+ * position. A spool file shorter than len is an error (APR_EOF).
+ */
+apr_status_t modrb_input_read(modrb_input_t *in, apr_off_t pos, char *dst,
+                              apr_size_t n, apr_size_t *got) {
+    apr_status_t rv;
+    apr_off_t at = pos;
+
+    *got = 0;
+
+    if (pos >= in->len) {
+        return APR_SUCCESS;
+    }
+
+    if ((apr_off_t)n > in->len - pos) {
+        n = (apr_size_t)(in->len - pos);
+    }
+
+    if (in->file == NULL) {
+        memcpy(dst, in->mem + pos, n);
+        *got = n;
+        return APR_SUCCESS;
+    }
+
+    rv = apr_file_seek(in->file, APR_SET, &at);
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
+
+    rv = apr_file_read_full(in->file, dst, n, got);
+
+    return rv == APR_SUCCESS || *got == n ? APR_SUCCESS : rv;
 }
 
 /*

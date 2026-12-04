@@ -1,0 +1,8 @@
+<h1>mod_rb test app</h1>
+<p>One route per feature mod_rb must handle. Rows: <code>test/rails/check/rows.rb</code>.</p>
+<ul>
+  <li><%= link_to "render 64 KB", render_kb_path(64) %> · <%= link_to "send_data 64 KB", data_path(64) %> · <%= link_to "send_file 1 MiB", "#{request.script_name}/file/small" %></li>
+  <li><%= link_to "Enumerator", "#{request.script_name}/enum?n=5&gap=0.5" %> · <%= link_to "SSE", "#{request.script_name}/sse?n=6&gap=0.5" %> · <%= link_to "render stream: true", "#{request.script_name}/template_stream" %></li>
+  <li><%= link_to "cookies/set", "#{request.script_name}/cookies/set" %> · <%= link_to "cookies", "#{request.script_name}/cookies" %> · <%= link_to "session", "#{request.script_name}/session/incr" %> · <%= link_to "form", "#{request.script_name}/form" %></li>
+  <li><%= link_to "redirect (path)", redirect_kind_path("path") %> · <%= link_to "redirect (url)", redirect_kind_path("url") %> · <%= link_to "env", env_info_path %></li>
+</ul>

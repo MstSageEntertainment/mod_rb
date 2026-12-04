@@ -1,0 +1,5 @@
+<h1>Form</h1>
+<%= form_with url: "#{request.script_name}/form", method: :post do |f| %>
+  <%= f.text_field :value %>
+  <%= f.submit "Send" %>
+<% end %>

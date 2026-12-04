@@ -1,0 +1,41 @@
+# Each route names the Rack body kind it produces, because that decides how
+# mod_rb sends it (finite: to_ary or to_path; stream: each only).
+Rails.application.routes.draw do
+  root "pages#index"                                          # finite (template)
+
+  # Responses (public, bounded by RbTest::PUBLIC_MAX_*)
+  get "render/:kb", to: "pages#render_kb", as: :render_kb     # finite (template of :kb KB)
+  get "data/:kb", to: "pages#data", as: :data                 # finite (send_data, to_ary)
+  get "file/small", to: "pages#file_small"                    # finite (send_file, to_path)
+  get "enum", to: "pages#enum"                                # stream (Enumerator)
+  get "sse", to: "stream#sse"                                 # stream (ActionController::Live)
+  get "template_stream", to: "stream#template_stream"         # stream (render stream: true)
+
+  # Requests
+  post "upload", to: "uploads#upload"                         # multipart: size + SHA-256 per part
+  post "raw", to: "uploads#raw"                               # any body, chunked too
+
+  # State
+  get "cookies", to: "pages#cookies_show"
+  get "cookies/set", to: "pages#cookies_set"
+  get "session/incr", to: "pages#session_incr"
+  get "redirect/:kind", to: "pages#redirect_kind", as: :redirect_kind
+  get "form", to: "pages#form"
+  post "form", to: "pages#form_submit"
+  get "env", to: "pages#env_info", as: :env_info
+
+  # Heavy: can tie up workers; reachable from the internal nets only (the front)
+  scope "heavy", controller: "heavy", as: "heavy" do
+    get "slow"                                                # sleep in the action
+    get "slow_body"                                           # stream with long gaps (idle timeout)
+    get "raise", action: :raise_action                        # finite 500 (error page)
+    get "raise_in_body"                                       # stream, raises after its first chunk
+    get "kill"                                                # Thread.current.kill in the action
+    get "swallow"                                             # rescues Timeout::Error and answers
+    get "huge_data/:mb", action: :huge_data                   # finite (send_data), up to 1 GB
+    get "huge_file/:mb", action: :huge_file                   # finite (send_file), up to 1 GB
+    get "sse_long", to: "heavy_stream#sse_long"               # stream (Live), no time cap
+    post "upload", to: "uploads#upload"
+    post "raw", to: "uploads#raw"
+  end
+end

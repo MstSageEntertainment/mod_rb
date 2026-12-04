@@ -20,6 +20,8 @@ module RbTest
     config.session_store :cookie_store, key: "_rbtest_session"
     config.active_support.deprecation = :log
     config.log_level = :info
+    # heavy/reload_touch writes it, so a row can force a development reload.
+    config.watchable_files << File.join(config.root, "tmp", "reload.txt")
     # Hosts: Rails' development defaults plus RAILS_DEVELOPMENT_HOSTS.
   end
 end

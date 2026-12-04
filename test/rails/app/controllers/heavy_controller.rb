@@ -4,11 +4,24 @@ require "timeout"
 # nets reach /heavy; nothing here is capped to the public limits.
 #
 # Not ActionController::Live (that is HeavyStreamController): under Live the
-# action runs on a thread of its own, so `kill` would kill that thread while
-# the request's thread waits forever for the response, holding Rails'
-# executor; in development the next reload then blocks every request (seen
-# under puma, 2026-12-04).
+# action runs on a thread of its own, so `kill` would kill that thread and
+# leave the response's stream open forever (HeavyStreamController#live_kill,
+# kept as its own row), instead of testing a kill of the request's thread.
 class HeavyController < ApplicationController
+  RELOAD_FILE = "tmp/reload.txt" # in config.watchable_files
+
+  # The token changes each time development mode reloads the app's code.
+  def reload_token
+    render plain: "#{ReloadMarker::TOKEN}\n"
+  end
+
+  # Makes the next request reload (development mode).
+  def reload_touch
+    path = Rails.root.join(RELOAD_FILE)
+    path.dirname.mkpath
+    File.write(path, "#{Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)}\n")
+    render plain: "touched\n"
+  end
 
   # The action itself is slow (RubyTimeout before the commit).
   def slow

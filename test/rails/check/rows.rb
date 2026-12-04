@@ -73,7 +73,10 @@ def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, 
   d = Digest::SHA256.new
   buf = +""
   t0 = now
-  Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", read_timeout: read_timeout) do |http|
+  # max_retries 0: Net::HTTP would otherwise send an idempotent request again
+  # after a read timeout, and a row must be exactly one request.
+  Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", read_timeout: read_timeout,
+                  max_retries: 0) do |http|
     http.request(req) do |res|
       r[:ttfb] = now - t0
       r[:status] = res.code.to_i
@@ -99,15 +102,23 @@ def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, 
       end
     end
   end
+  finish(r, d, t0, jar)
+rescue EOFError, Errno::ECONNRESET, Errno::ECONNABORTED, Net::ReadTimeout => e
+  # Net::HTTP#request reads the rest of the body again after the block, so a
+  # body cut off inside read_body raises a second time here: keep the status
+  # and bytes already seen. Only with no status line is it "no response".
+  return finish(r.merge(aborted: true), d, t0, jar) if r && r[:status]
+
+  { aborted: true, status: 0, error: e.class.name, bytes: 0, events: [], total: now - t0 }
+end
+
+def finish(r, d, t0, jar)
   r[:total] = now - t0
   r[:sha256] = d.hexdigest
   if jar && (set = r[:headers]["set-cookie"])
     set.each { |c| k, v = c.split(";", 2).first.split("=", 2); jar[k] = v }
   end
   r
-rescue EOFError, Errno::ECONNRESET, Net::ReadTimeout => e
-  # No response at all (no status line): the connection closed or stalled.
-  { aborted: true, status: 0, error: e.class.name, bytes: 0, events: [], total: now - t0 }
 end
 
 ROWS = []
@@ -172,7 +183,11 @@ row "render 32 KB (finite)", get: "/render/32", status: 200, framing: :length, m
 row "render 1 MB (finite)", get: "/render/1024", status: 200, min_bytes: 1024 * 1024
 row "send_data 64 KB (to_ary)", get: "/data/64", status: 200, framing: :length, bytes: 65_536, sha256: fixture_sha(65_536)
 row "send_data 10 MB (to_ary)", get: "/data/10240", status: 200, bytes: 10 << 20, sha256: fixture_sha(10 << 20)
-row "send_file 1 MiB (to_path)", get: "/file/small", status: 200, framing: :length, bytes: 1 << 20, sha256: fixture_sha(1 << 20)
+# Rails sets no Content-Length on these; Puma computes one. mod_rb sends a
+# to_path body chunked until step 5c, and a one-chunk to_ary body with
+# Content-Length only if its end reaches the handler before the commit does.
+row "send_file 1 MiB (to_path)", get: "/file/small", status: 200, bytes: 1 << 20, sha256: fixture_sha(1 << 20),
+    puma: { framing: :length }
 row "Enumerator, 5 lines 0.5 s apart (stream)", get: "/enum?n=5&gap=0.5", split: /\n/, status: 200,
     framing: :chunked, events: { n: 5, gap: 0.5 }
 row "SSE, 6 events 0.5 s apart (Live)", get: "/sse?n=6&gap=0.5", split: /\n\n/, status: 200,
@@ -248,6 +263,16 @@ row "raw body, chunked 5 MB" do
   j = json_of(r)
   [r, { status: 200, check: ->(_) { (j["size"] == data.bytesize && j["sha256"] == Digest::SHA256.hexdigest(data)) || "got #{j['size']}" } }]
 end
+# LimitRequestBody guards the public paths while mod_rb reads whole bodies
+# into memory; the config under test sets 11 MiB there. Puma has no limit.
+[["Content-Length", false], ["chunked", true]].each do |kind, chunked|
+  row "raw body over LimitRequestBody (#{kind})" do
+    data = "x" * (12 << 20)
+    hdr = { "Content-Type" => "application/octet-stream" }
+    r = chunked ? exchange("post", "/raw", headers: hdr, body_stream: StringIO.new(data)) : exchange("post", "/raw", headers: hdr, body: data)
+    [r, { mod_rb: { status: 413 }, puma: { info: true } }]
+  end
+end
 
 # Heavy rows (internal nets only; --heavy) ---------------------------------
 
@@ -259,18 +284,20 @@ row "heavy: stream, gaps within RubyIdleTimeout", heavy: true, get: "/heavy/slow
 row "heavy: stream, gap past RubyIdleTimeout", heavy: true, get: "/heavy/slow_body?n=3&gap=#{IDLE + 1}", split: /\n/,
     mod_rb: { status: 200, aborted: true, max_total: IDLE + 1.5 }, puma: { status: 200, events: { n: 3, gap: IDLE + 1 } }
 row "heavy: raise in the action (error page)", heavy: true, get: "/heavy/raise", status: 500, framing: :length
+# Puma (8.1.3) writes a second response ("HTTP/1.1 500 ...") into the open
+# chunked body after the first chunk (measured), hence INFO there.
 row "heavy: raise after the first chunk", heavy: true, get: "/heavy/raise_in_body",
     mod_rb: { status: 200, aborted: true, includes: "first chunk" }, puma: { info: true }
-# puma never answers a request whose thread was killed (measured: no status
-# line within the read timeout), hence the shorter timeout and INFO there.
+# Puma closes the connection without a response when the request's thread is
+# killed (measured: after about 0.06 s), hence INFO there.
 row "heavy: kill in the action", heavy: true, get: "/heavy/kill", read_timeout: 15,
     mod_rb: { status: 500 }, puma: { info: true }
 row "heavy: swallowed timeout", heavy: true, get: "/heavy/swallow?s=#{T + 2}",
     mod_rb: { status: 500, max_total: T + 1.5 }, puma: { status: 200 }
 row "heavy: send_data 100 MB", heavy: true, get: "/heavy/huge_data/100", status: 200,
     bytes: 100 << 20, sha256: fixture_sha(100 << 20)
-row "heavy: send_file 100 MB", heavy: true, get: "/heavy/huge_file/100", status: 200, framing: :length,
-    bytes: 100 << 20, sha256: fixture_sha(100 << 20)
+row "heavy: send_file 100 MB", heavy: true, get: "/heavy/huge_file/100", status: 200,
+    bytes: 100 << 20, sha256: fixture_sha(100 << 20), puma: { framing: :length }
 row "heavy: SSE, 4 events 1 s apart", heavy: true, get: "/heavy/sse_long?n=4&gap=1", split: /\n\n/,
     status: 200, framing: :chunked, events: { n: 4, gap: 1.0 }
 row "heavy: raw body, chunked 50 MB", heavy: true do
@@ -280,6 +307,22 @@ row "heavy: raw body, chunked 50 MB", heavy: true do
   [r, { status: 200, check: ->(_) { (j["size"] == data.bytesize && j["sha256"] == Digest::SHA256.hexdigest(data)) || "got #{j['size']}" } }]
 end
 row "heavy: after the kill, the app still answers", heavy: true, get: "/", status: 200
+# Live + kill (HeavyStreamController#live_kill): the body's stream is never
+# closed. mod_rb must end it at RubyTimeout with a 500; Puma never ends it
+# (INFO), and its stuck request then blocks the development reload below.
+# These three rows run last: under Puma they leave the app wedged.
+row "heavy: Live kill (stream never closed)", heavy: true, get: "/heavy/live_kill", read_timeout: T + 10,
+    mod_rb: { status: 500, max_total: T + 1.5 }, puma: { info: true }
+row "heavy: after the Live kill, the app answers", heavy: true, get: "/", read_timeout: 15, status: 200
+row "heavy: development reload after the Live kill", heavy: true do
+  before = exchange("get", "/heavy/reload_token", read_timeout: 15)
+  exchange("get", "/heavy/reload_touch", read_timeout: 15)
+  r = exchange("get", "/heavy/reload_token", read_timeout: 15)
+  [r, { status: 200, puma: { info: true }, check: lambda { |x|
+    next "first token request: #{before[:status]}" unless before[:status] == 200
+    x[:body].to_s != before[:body].to_s || "token unchanged: no reload"
+  } }]
+end
 
 # Run ------------------------------------------------------------------------
 

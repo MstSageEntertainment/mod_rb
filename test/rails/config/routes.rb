@@ -35,6 +35,9 @@ Rails.application.routes.draw do
     get "huge_data/:mb", action: :huge_data                   # finite (send_data), up to 1 GB
     get "huge_file/:mb", action: :huge_file                   # finite (send_file), up to 1 GB
     get "sse_long", to: "heavy_stream#sse_long"               # stream (Live), no time cap
+    get "live_kill", to: "heavy_stream#live_kill"             # stream (Live) that never ends
+    get "reload_token"                                        # changes on each reload
+    get "reload_touch"                                        # forces the next reload
     post "upload", to: "uploads#upload"
     post "raw", to: "uploads#raw"
   end

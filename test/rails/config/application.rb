@@ -5,6 +5,20 @@ require "action_view/railtie"
 require "propshaft"
 
 module RbTest
+  # Stage D (Action Cable over solid_cable/MySQL), only with RBTEST_CABLE=1.
+  # Without it nothing below is required and app/cable is ignored, so the app
+  # is the r51 app: no Active Record, Active Job or Action Cable loaded.
+  CABLE = ENV["RBTEST_CABLE"] == "1"
+end
+
+if RbTest::CABLE
+  require "active_record/railtie"
+  require "active_job/railtie"
+  require "action_cable/engine"
+  require "solid_cable"
+end
+
+module RbTest
   # Limits for the public routes; /heavy has its own (internal nets only).
   PUBLIC_MAX_BYTES = 10 * 1024 * 1024
   PUBLIC_MAX_SECONDS = 5.0
@@ -23,5 +37,19 @@ module RbTest
     # heavy/reload_touch writes it, so a row can force a development reload.
     config.watchable_files << File.join(config.root, "tmp", "reload.txt")
     # Hosts: Rails' development defaults plus RAILS_DEVELOPMENT_HOSTS.
+
+    if CABLE
+      # Never check pending migrations per request (the generated development.rb
+      # sets :page_load; this app has none, but say so).
+      config.active_record.migration_error = false
+      # The in-app mount (/cable_inapp) only on request: the Stage D row that
+      # shows mod_rb without rack.hijack. The cable itself runs on Puma
+      # (cable/config.ru) behind the front.
+      config.action_cable.mount_path = ENV["RBTEST_CABLE_INAPP"] == "1" ? "/cable_inapp" : nil
+      config.action_cable.allowed_request_origins =
+        ENV.fetch("RBTEST_CABLE_ORIGINS", "http://127.0.0.1:8110,http://localhost:8110").split(",")
+    else
+      Rails.autoloaders.main.ignore(File.join(config.root, "app", "cable"))
+    end
   end
 end

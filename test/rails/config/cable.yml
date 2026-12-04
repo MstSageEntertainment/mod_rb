@@ -1,0 +1,7 @@
+# Stage D only (RBTEST_CABLE=1). Short retention, so the table stays small
+# between runs; polling at solid_cable's default.
+development:
+  adapter: solid_cable
+  polling_interval: 0.1.seconds
+  message_retention: 1.minute
+  autotrim: true

@@ -1,0 +1,13 @@
+# Stage D only (RBTEST_CABLE=1): solid_cable's messages in the local MySQL.
+# Account and database from D-E1; the password comes from the environment
+# (mod_rb: RubyPassEnv; the Puma cable server: RBTEST_CABLE_ENV_FILE).
+development:
+  adapter: trilogy
+  host: 127.0.0.1
+  port: 3306
+  database: rbtest_cable
+  username: rbtest_cable
+  password: <%= ENV["RBTEST_CABLE_DB_PASSWORD"] %>
+  encoding: utf8mb4
+  # RubyThreads/Puma threads, plus solid_cable's listener, writer and trim threads
+  pool: <%= ENV.fetch("RBTEST_CABLE_DB_POOL", "10") %>

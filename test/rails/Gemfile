@@ -10,3 +10,19 @@ gem "puma", "8.1.3" # the reference server (rows, benchmark, bin/cable)
 
 # Windows does not include zoneinfo files.
 gem "tzinfo-data", platforms: %i[windows jruby]
+
+# Stage D (Action Cable, solid_cable on MySQL). Optional: Bundler puts these on
+# the load path only with RBTEST_CABLE=1 (config/boot.rb adds BUNDLE_WITH=cable),
+# so without it the app loads exactly the r51 gems.
+group :cable, optional: true do
+  gem "actioncable", "8.1.4.1"
+  gem "activerecord", "8.1.4.1"
+  gem "activejob", "8.1.4.1" # solid_cable's TrimJob
+  gem "solid_cable", "4.1.0"
+  gem "trilogy", "2.13.3"
+  # Pinned to the versions already installed for this Ruby: unpinned, the lock
+  # resolves websocket-driver 0.9.2 and globalid 1.5.0, which aren't installed,
+  # and Stage D installs nothing (bundle install would need approval first).
+  gem "websocket-driver", "0.9.1"
+  gem "globalid", "1.4.0"
+end

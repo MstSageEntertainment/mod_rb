@@ -1,0 +1,3 @@
+# Rails' tasks. The db: tasks exist only with RBTEST_CABLE=1 (Stage D).
+require_relative "config/application"
+Rails.application.load_tasks

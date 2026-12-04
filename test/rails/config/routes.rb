@@ -53,4 +53,13 @@ Rails.application.routes.draw do
     get "deleted/:mb", action: :deleted                       # finite (send_file, deleted while sent)
   end
   mount Rack::Files.new(Rails.root.join("tmp", "fixtures").to_s), at: "/heavy/sf/files" # to_path; 206 bodies are each-only
+
+  # Stage D (heavy, RBTEST_CABLE=1 only): broadcasts through solid_cable
+  if RbTest::CABLE
+    scope "heavy/cable", controller: "cable", as: "cable" do
+      post "broadcast"                                        # finite; n broadcasts (1..1000)
+      get "status"                                            # finite (JSON)
+      post "thread_abort"                                     # finite; a thread that raises under abort_on_exception
+    end
+  end
 end

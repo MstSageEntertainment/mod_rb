@@ -24,6 +24,10 @@ Rails.application.routes.draw do
   post "form", to: "pages#form_submit"
   get "env", to: "pages#env_info", as: :env_info
 
+  # Benchmark (test/bench); bench/rack is answered in config.ru, before Rails
+  get "bench/hello", to: "bench#hello"                       # finite (render plain)
+  get "bench/json", to: "bench#json"                         # finite (render json, about 1 KB)
+
   # Heavy: can tie up workers; reachable from the internal nets only (the front)
   scope "heavy", controller: "heavy", as: "heavy" do
     get "slow"                                                # sleep in the action

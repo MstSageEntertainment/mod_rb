@@ -225,6 +225,9 @@ static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild) {
     }
 
     ap_run_child_stopping(pchild, 1);
+    /* exit(0) skips pchild's cleanups: log what the app wrote last (Ruby's
+     * report of the exception that ended it, finding 29). */
+    modrb_output_drain();
     exit(0);
 }
 

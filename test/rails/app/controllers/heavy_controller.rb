@@ -23,6 +23,43 @@ class HeavyController < ApplicationController
     render plain: "touched\n"
   end
 
+  # Finding 29: tagged lines on the process's stdout and stderr, so a row
+  # can find each one in the server's log: puts, $stderr, a Logger on
+  # STDOUT (Rails' production logger), control characters, a line written
+  # in two parts, a child process, and optionally a long line (long=bytes),
+  # a burst (burst=lines) and an abort_on_exception thread (abort=1, which
+  # ends the VM after the response: RubyAppAbort, finding 33).
+  def output
+    tag = params[:tag].to_s[/\A[\w-]{1,40}\z/] or return head(:bad_request)
+    long = int_param(:long, 0, 1_000_000)
+    burst = int_param(:burst, 0, 1_000_000)
+
+    $stdout.puts "f29 #{tag} puts"
+    $stderr.puts "f29 #{tag} stderr"
+    ActiveSupport::Logger.new(STDOUT).info("f29 #{tag} logger")
+    STDOUT.write "f29 #{tag} esc \e[31mred\e[0m bell\a cr\rend\n"
+    STDOUT.write "f29 #{tag} part1 "
+    STDOUT.write "part2\n"
+    system("echo f29 #{tag} child")
+    STDOUT.write "f29 #{tag} long #{"x" * long}\n" if long > 0
+    burst.times { |i| STDOUT.write "f29 #{tag} burst #{i}\n" }
+    # Each stream has its own reader: a row waits for both last lines.
+    $stdout.puts "f29 #{tag} fin"
+    $stderr.puts "f29 #{tag} end"
+
+    if params[:abort] == "1"
+      Thread.new do
+        Thread.current.report_on_exception = true
+        Thread.current.abort_on_exception = true
+        sleep 0.3
+        $stdout.puts "f29 #{tag} last"
+        raise "f29 #{tag} abort"
+      end
+    end
+
+    render plain: "wrote #{tag}\n"
+  end
+
   # The action itself is slow (RubyTimeout before the commit).
   def slow
     sleep float_param(:s, 1.0, 0.0, 600.0)

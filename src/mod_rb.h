@@ -50,6 +50,10 @@ extern module AP_MODULE_DECLARE_DATA rb_module;
 
 enum { MODRB_APP_ABORT_RESTART = 0, MODRB_APP_ABORT_IGNORE };
 
+/* Finding 29: RubyStdout / RubyStderr. errorlog (the default) captures the
+ * stream into httpd's error log; inherit leaves the child's fd as it is. */
+enum { MODRB_OUTPUT_ERRORLOG = 0, MODRB_OUTPUT_INHERIT };
+
 /* vm->ending */
 enum { MODRB_ENDING_NONE = 0, MODRB_ENDING_RESTART, MODRB_ENDING_FAILED };
 
@@ -106,6 +110,10 @@ typedef struct {
     int app_dir_line;
     const char *temp_dir; /* RubyTempDir, absolute; NULL: APR's temp dir */
     int app_abort;        /* RubyAppAbort: MODRB_APP_ABORT_* */
+    int stdout_mode;      /* RubyStdout: MODRB_OUTPUT_* */
+    int stderr_mode;      /* RubyStderr: MODRB_OUTPUT_* */
+    int output_level;     /* RubyOutputLevel, if output_level_set */
+    int output_level_set; /* 0: APLOG_NOTICE */
 } modrb_srv_cfg_t;
 
 /* Request bodies up to this many bytes stay in memory; larger ones are
@@ -323,6 +331,13 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s);
 int modrb_abort_failed(void);
 int modrb_abort_record(server_rec *s, int *n);
 void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild);
+
+/* output.c: the app's stdout and stderr into the error log (finding 29;
+ * plain C, no Ruby). child_init calls it before the VM thread exists; the
+ * drain runs in a pchild cleanup, and before worker/event's exit(0). */
+void modrb_output_child_init(apr_pool_t *pchild, server_rec *s,
+                             const modrb_srv_cfg_t *cfg);
+void modrb_output_drain(void);
 
 /* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
 void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,

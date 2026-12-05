@@ -488,6 +488,70 @@ static const char *modrb_set_app_abort(cmd_parms *cmd, void *dummy,
 }
 
 /*
+ * RubyStdout / RubyStderr errorlog|inherit (finding 29): errorlog, the
+ * default, captures the child's fd 1 / fd 2 into the error log, one line per
+ * entry at RubyOutputLevel (output.c); inherit leaves the fd as httpd set it
+ * up (under the Windows service stdout is NUL; stderr is the error log,
+ * raw). Server config only: the fds are the process's.
+ */
+static const char *modrb_set_output(cmd_parms *cmd, void *dummy,
+                                    const char *arg) {
+    modrb_srv_cfg_t *cfg;
+    int mode;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    if (strcasecmp(arg, "errorlog") == 0) {
+        mode = MODRB_OUTPUT_ERRORLOG;
+    } else if (strcasecmp(arg, "inherit") == 0) {
+        mode = MODRB_OUTPUT_INHERIT;
+    } else {
+        return apr_pstrcat(cmd->pool, cmd->cmd->name, ": errorlog or inherit",
+                           NULL);
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+
+    if (cmd->info == (void *)1) {
+        cfg->stdout_mode = mode;
+    } else {
+        cfg->stderr_mode = mode;
+    }
+
+    return NULL;
+}
+
+/*
+ * RubyOutputLevel <level> (finding 29): the level of the captured lines.
+ * notice, the default, is always logged (log.c:1216); any other level obeys
+ * LogLevel for mod_rb (LogLevel rb:...).
+ */
+static const char *modrb_set_output_level(cmd_parms *cmd, void *dummy,
+                                          const char *arg) {
+    modrb_srv_cfg_t *cfg;
+    int level;
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+
+    if (err != NULL) {
+        return err;
+    }
+
+    err = ap_parse_log_level(arg, &level);
+    if (err != NULL) {
+        return apr_pstrcat(cmd->pool, "RubyOutputLevel: ", err, NULL);
+    }
+
+    cfg = ap_get_module_config(cmd->server->module_config, &rb_module);
+    cfg->output_level = level;
+    cfg->output_level_set = 1;
+
+    return NULL;
+}
+
+/*
  * Step 5c: the canonical path of an open file or directory, read from the
  * handle itself, so every junction or symlink on the way is resolved and
  * nothing can change between the containment check and the open. Both the
@@ -800,6 +864,15 @@ static const command_rec modrb_cmds[] = {
     AP_INIT_TAKE1("RubyAppAbort", modrb_set_app_abort, NULL, RSRC_CONF,
                   "restart (default): a new child when the app ends the Ruby "
                   "VM, 503 once it has done so too often; ignore: log it"),
+    AP_INIT_TAKE1("RubyStdout", modrb_set_output, (void *)1, RSRC_CONF,
+                  "errorlog (default): the app's stdout into the error log, "
+                  "one entry per line; inherit: leave it as it is"),
+    AP_INIT_TAKE1("RubyStderr", modrb_set_output, (void *)2, RSRC_CONF,
+                  "errorlog (default): the app's stderr into the error log, "
+                  "one entry per line; inherit: leave it as it is (raw)"),
+    AP_INIT_TAKE1("RubyOutputLevel", modrb_set_output_level, NULL, RSRC_CONF,
+                  "Log level of the captured stdout and stderr lines "
+                  "(default notice, always logged)"),
     {NULL}};
 
 /*
@@ -1140,6 +1213,12 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
                          app_path);
         }
         return;
+    }
+
+    /* Finding 29: before the VM thread exists, so before ruby_sysinit.
+     * Only with an app: without one nothing of mod_rb's writes there. */
+    if (app_path != NULL) {
+        modrb_output_child_init(p, s, cfg);
     }
 
     modrb_vm_start(p, s, app_path, cfg->app_kind, cfg->threads, cfg->app_abort);

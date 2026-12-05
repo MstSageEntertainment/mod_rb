@@ -1617,6 +1617,22 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             }
         }
 #endif /* ifdef WIN32 */
+        /* Finding 29: stdout may be a pipe to the error log now (output.c),
+         * and Ruby buffers an IO that isn't a tty; Logger doesn't set sync
+         * on an IO it is given (log_device.rb:78-90), nor does Rails. */
+        {
+            int state = 0;
+
+            rb_eval_string_protect("STDOUT.sync = true\n"
+                                   "STDERR.sync = true\n",
+                                   &state);
+
+            if (state) {
+                ap_log_error(APLOG_MARK, APLOG_WARNING, 0, vm->s,
+                             "mod_rb: could not set STDOUT.sync");
+                rb_set_errinfo(Qnil);
+            }
+        }
         modrb_rack_init();
 #ifdef WIN32
         SetConsoleCtrlHandler(modrb_console_handler, TRUE);

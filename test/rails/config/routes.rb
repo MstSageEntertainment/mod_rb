@@ -43,6 +43,7 @@ Rails.application.routes.draw do
     get "live_kill", to: "heavy_stream#live_kill"             # stream (Live) that never ends
     get "reload_token"                                        # changes on each reload
     get "reload_touch"                                        # forces the next reload
+    get "output"                                              # finding 29: writes to stdout and stderr
     post "upload", to: "uploads#upload"
     post "raw", to: "uploads#raw"
     post "raw_fail", to: "uploads#raw_fail"                  # reads, then raises/kills/sleeps

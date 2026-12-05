@@ -5,6 +5,8 @@
 #
 #   ruby check/rows.rb BASE [--server mod_rb|puma] [--heavy] [--only REGEX]
 #                           [--timeout SECS] [--idle SECS]
+#                           [--error-log FILE [--output errorlog|inherit]
+#                            [--output-abort]]
 #
 # BASE is the app's root URL including its mount, e.g. http://127.0.0.1:8095/rbtest.
 # --server picks the expectations: mod_rb's (default) or puma's (the reference
@@ -40,6 +42,13 @@ OptionParser.new do |o|
   # The same app mounted with no RubySendfileRoot (the mod_rb fixture's
   # /norootrb), for the X-Sendfile-without-roots row; INFO without it.
   o.on("--noroot URL") { |v| opts[:noroot] = v }
+  # Finding 29: the server's error log, when it runs on this machine, for the
+  # rows that look for the app's stdout and stderr there (INFO without it);
+  # --output is the config's RubyStdout/RubyStderr; --output-abort adds the
+  # row that ends the VM (RubyAppAbort restart: the child is replaced).
+  o.on("--error-log FILE") { |v| opts[:error_log] = v }
+  o.on("--output MODE") { |v| opts[:output] = v }
+  o.on("--output-abort") { opts[:output_abort] = true }
 end.parse!
 BASE = URI(ARGV.fetch(0) { abort "usage: ruby check/rows.rb BASE [options]" }.chomp("/"))
 SERVER = opts[:server]
@@ -48,6 +57,8 @@ IDLE = opts[:idle]
 MEM = opts[:input_memory]
 SPOOL = opts[:spool]
 NOROOT = opts[:noroot] && URI(opts[:noroot].chomp("/"))
+ERRLOG = opts[:error_log]
+OUTPUT = opts.fetch(:output, "errorlog")
 # The app's tmp/fixtures, when the server runs from this checkout.
 FIXTURES = File.expand_path("../tmp/fixtures", __dir__)
 
@@ -585,6 +596,107 @@ row "heavy: workers free during three slow 1 GB downloads", heavy: true do
   after = exchange("get", "/")
   [r, { mod_rb: { status: 200, max_total: 1.5, check: ->(_) { after[:status] == 200 || "then / gave #{after[:status]}" } },
         puma: { info: true } }]
+end
+# Finding 29: the app's stdout and stderr (heavy/output). With RubyStdout and
+# RubyStderr errorlog each line is one error log entry at rb:notice, prefixed
+# "mod_rb stdout: " / "mod_rb stderr: ", control characters escaped by httpd
+# itself (\xHH, \r); httpd's
+# own lines never come back through the capture (the loop guard). With
+# inherit nothing is prefixed and stderr's lines are raw. Puma, or no
+# --error-log: INFO.
+OUT_P = "mod_rb stdout: "
+OUT_E = "mod_rb stderr: "
+OUT_NONE = { status: 0, events: [], bytes: 0 }.freeze
+def output_rows? = ERRLOG && SERVER == "mod_rb"
+def output_tag = "t#{Process.pid}x#{rand(1 << 30).to_s(36)}"
+def log_size = File.size?(ERRLOG).to_i
+def log_since(off) = File.open(ERRLOG, "rb") { |f| f.seek(off); f.read.to_s }.lines.map(&:chomp)
+# Waits until every needle is in the log (stdout and stderr have a reader
+# each, so their lines can arrive in either order).
+def wait_log(off, needles, secs)
+  needles = Array(needles)
+  limit = now + secs
+  loop do
+    lines = log_since(off)
+    return lines if needles.all? { |n| lines.any? { _1.include?(n) } } || now > limit
+    sleep 0.1
+  end
+end
+def once(lines, bad, what, &match)
+  n = lines.count(&match)
+  bad << "#{what}: #{n} lines (want 1)" unless n == 1
+end
+
+row "heavy: app stdout and stderr in the error log", heavy: true do
+  next [OUT_NONE, { info: true }] unless output_rows?
+  tag = output_tag
+  off = log_size
+  r = exchange("get", "/heavy/output?tag=#{tag}&long=20000")
+  # inherit: stdout doesn't reach the log, only stderr's raw lines do.
+  lines = wait_log(off, OUTPUT == "inherit" ? ["f29 #{tag} end"] : ["f29 #{tag} fin", "f29 #{tag} end"], 10)
+  mine = lines.select { _1.include?("f29 #{tag}") || _1.match?(/#{OUT_P}x+\z/o) }
+  bad = []
+  if OUTPUT == "inherit"
+    bad << "a prefixed line" if mine.any? { _1.include?(OUT_P) || _1.include?(OUT_E) }
+    once(lines, bad, "raw stderr") { _1 == "f29 #{tag} stderr" }
+    once(lines, bad, "raw stderr end") { _1 == "f29 #{tag} end" }
+  else
+    once(lines, bad, "puts") { _1.end_with?("#{OUT_P}f29 #{tag} puts") && _1.include?("[rb:notice]") && _1.match?(/\[pid \d+/) }
+    once(lines, bad, "stderr") { _1.end_with?("#{OUT_E}f29 #{tag} stderr") }
+    once(lines, bad, "logger") { _1.end_with?("#{OUT_P}f29 #{tag} logger") }
+    once(lines, bad, "escapes") { _1.end_with?("#{OUT_P}f29 #{tag} esc \\x1b[31mred\\x1b[0m bell\\x07 cr\\rend") }
+    once(lines, bad, "two writes") { _1.end_with?("#{OUT_P}f29 #{tag} part1 part2") }
+    once(lines, bad, "child process") { _1.end_with?("#{OUT_P}f29 #{tag} child") }
+    once(lines, bad, "fin") { _1.end_with?("#{OUT_P}f29 #{tag} fin") }
+    once(lines, bad, "end") { _1.end_with?("#{OUT_E}f29 #{tag} end") }
+    # 20,000 x after "f29 TAG long ": pieces of 7,680 bytes, in order.
+    pieces = lines.filter_map { _1[/#{OUT_P}((?:f29 #{tag} long )?x+)\z/, 1] }
+    joined = pieces.join
+    bad << "long line: #{pieces.size} pieces, #{joined.bytesize} bytes" unless
+      joined == "f29 #{tag} long #{'x' * 20_000}" && pieces.size == 3 && pieces[0..-2].all? { _1.bytesize == 7680 }
+    # Each line once: 8 short lines and the long line's first piece.
+    n = lines.count { _1.include?("f29 #{tag}") }
+    bad << "#{n} tagged lines (want 9)" unless n == 9
+  end
+  # httpd's own entries never come back through the capture.
+  loops = lines.count { _1.match?(/mod_rb std(?:out|err): .*\[\w+:\w+\] \[pid /) }
+  bad << "#{loops} looped httpd lines" if loops > 0
+  [r, { status: 200, puma: { info: true }, check: ->(_) { bad.empty? || bad.join("; ") } }]
+end
+row "heavy: a 1 MB burst on stdout arrives whole and in order", heavy: true do
+  next [OUT_NONE, { info: true }] unless output_rows? && OUTPUT == "errorlog"
+  tag = output_tag
+  off = log_size
+  r = exchange("get", "/heavy/output?tag=#{tag}&burst=40000", read_timeout: 120)
+  lines = wait_log(off, ["f29 #{tag} fin", "f29 #{tag} end"], 60)
+  nums = lines.filter_map { _1[/#{OUT_P}f29 #{tag} burst (\d+)\z/, 1]&.to_i }
+  ok = nums == (0...40_000).to_a
+  [r, { status: 200, check: ->(_) { ok || "#{nums.size} burst lines, #{nums.uniq.size} distinct, in order: #{nums == nums.sort}" } }]
+end
+# The app ends the VM right after its response (an abort_on_exception
+# thread): the lines it wrote last and Ruby's report of the exception must
+# reach the log before the child goes (worker/event exit(0) skips pchild's
+# cleanups: the drain runs first), and a new child must answer.
+row "heavy: app output before an abort (RubyAppAbort restart)", heavy: true do
+  next [OUT_NONE, { info: true }] unless output_rows? && OUTPUT == "errorlog" && opts[:output_abort]
+  tag = output_tag
+  off = log_size
+  r = exchange("get", "/heavy/output?tag=#{tag}&abort=1")
+  lines = wait_log(off, "f29 #{tag} abort (RuntimeError)", 45)
+  after = nil
+  limit = now + 60
+  until (after = (exchange("get", "/", read_timeout: 10) rescue nil)) && after[:status] == 200
+    break if now > limit
+    sleep 0.5
+  end
+  lines = log_since(off)
+  bad = []
+  once(lines, bad, "last line") { _1.end_with?("#{OUT_P}f29 #{tag} last") }
+  bad << "no report of the thread's exception" unless lines.any? { _1.include?(OUT_E) && _1.include?("terminated with exception") }
+  once(lines, bad, "the exception") { _1.include?(OUT_E) && _1.include?("f29 #{tag} abort (RuntimeError)") }
+  bad << "no restart line" unless lines.any? { _1.include?("mod_rb: ") && _1.include?("restart") && !_1.include?(OUT_E) }
+  bad << "then / gave #{after && after[:status]}" unless after && after[:status] == 200
+  [r, { status: 200, check: ->(_) { bad.empty? || bad.join("; ") } }]
 end
 # Live + kill (HeavyStreamController#live_kill): the body's stream is never
 # closed. mod_rb must end it at RubyTimeout with a 500; Puma never ends it

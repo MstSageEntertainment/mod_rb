@@ -26,3 +26,10 @@ group :cable, optional: true do
   gem "websocket-driver", "0.9.1"
   gem "globalid", "1.4.0"
 end
+
+# Finding 18 (item 7): crash triggers, only with RBTEST_CRASH=1 (config/boot.rb
+# adds BUNDLE_WITH=crash; under mod_rb conf/mod_rb-railstest.conf -D CRASH sets
+# it, since mod_rb runs bundler/setup before config.ru). Already installed.
+group :crash, optional: true do
+  gem "fiddle", "1.1.8"
+end

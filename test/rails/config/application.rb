@@ -9,6 +9,8 @@ module RbTest
   # Without it nothing below is required and app/cable is ignored, so the app
   # is the r51 app: no Active Record, Active Job or Action Cable loaded.
   CABLE = ENV["RBTEST_CABLE"] == "1"
+  # Finding 18: heavy/crash/:kind (CrashController) only with RBTEST_CRASH=1.
+  CRASH = ENV["RBTEST_CRASH"] == "1"
 end
 
 if RbTest::CABLE
@@ -53,3 +55,6 @@ module RbTest
     end
   end
 end
+
+# Finding 18: a crash while the app loads (under mod_rb: on the VM thread).
+Process.kill(:SEGV, Process.pid) if ENV["RBTEST_CRASH_LOAD"] == "segv"

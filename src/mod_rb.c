@@ -93,8 +93,8 @@ static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
  */
 static const char *modrb_location_mount(cmd_parms *cmd) {
     static const char *const stops[] = {
-        "<LocationMatch", "<Directory", "<DirectoryMatch",
-        "<Files",         "<FilesMatch", "<Proxy",
+        "<LocationMatch", "<Directory",   "<DirectoryMatch",
+        "<Files",         "<FilesMatch",  "<Proxy",
         "<ProxyMatch",    "<VirtualHost", NULL};
     const ap_directive_t *d;
 
@@ -274,10 +274,9 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
         const modrb_env_t *prev = &APR_ARRAY_IDX(cfg->env, i, modrb_env_t);
 
         if (modrb_env_name_eq(prev->name, name)) {
-            return apr_psprintf(cmd->pool,
-                                "%s %s: already set by %s %s at %s:%d", what,
-                                name, prev->directive, prev->name, prev->file,
-                                prev->line);
+            return apr_psprintf(
+                cmd->pool, "%s %s: already set by %s %s at %s:%d", what, name,
+                prev->directive, prev->name, prev->file, prev->line);
         }
     }
 
@@ -298,8 +297,8 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
  * value still holding "${...}" was not resolved; it is refused rather than
  * passed on literally. The message says nothing about the value.
  */
-static const char *modrb_set_env(cmd_parms *cmd, void *dummy,
-                                 const char *name, const char *value) {
+static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
+                                 const char *value) {
     const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
     const char *open;
 
@@ -326,8 +325,8 @@ static const char *modrb_set_env(cmd_parms *cmd, void *dummy,
  * through the config line, so spaces, quotes and backslashes survive and no
  * config dump shows it.
  */
-static const char *modrb_pass_env(cmd_parms *cmd, void *dummy,
-                                  const char *name, const char *source) {
+static const char *modrb_pass_env(cmd_parms *cmd, void *dummy, const char *name,
+                                  const char *source) {
     const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
     const char *ref;
     const char *value;
@@ -884,10 +883,10 @@ static const command_rec modrb_cmds[] = {
  */
 static int modrb_env_set(apr_pool_t *p, const char *name, const char *value) {
 #ifdef _WIN32
-    int nlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
-                                   NULL, 0);
-    int vlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1,
-                                   NULL, 0);
+    int nlen =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, NULL, 0);
+    int vlen =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, NULL, 0);
     wchar_t *wname;
     wchar_t *wvalue;
     int rc;
@@ -1182,6 +1181,9 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     /* Before the VM thread exists (finding 25). */
     modrb_tramp_install(s);
 #endif
+
+    /* Finding 18: before ruby_init, which keeps it and chains to it. */
+    modrb_crash_guard_process();
 
     if (!modrb_env_apply(p, s, cfg) && app_path != NULL) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
@@ -1740,8 +1742,17 @@ static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
 }
 
 static void modrb_register_hooks(apr_pool_t *p) {
+    /* Finding 18: the child must finish mpm_winnt's listener handoff
+     * (winnt_child_init, mpm_winnt.c:1661-1678) before the app loads, or a
+     * load crash kills the parent: create_process is still waiting for the
+     * child to take its listeners, and a child that dies there makes it
+     * log AH00419 and exit. Other MPMs have no "mpm_winnt.c" hook, and
+     * APR ignores a predecessor that isn't registered. */
+    static const char *const modrb_child_init_pre[] = {"mpm_winnt.c", NULL};
+
     ap_hook_post_config(modrb_post_config, NULL, NULL, APR_HOOK_MIDDLE);
-    ap_hook_child_init(modrb_child_init, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_child_init(modrb_child_init, modrb_child_init_pre, NULL,
+                       APR_HOOK_MIDDLE);
     ap_hook_handler(modrb_handler, NULL, NULL, APR_HOOK_MIDDLE);
 }
 

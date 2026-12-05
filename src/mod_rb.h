@@ -104,8 +104,8 @@ typedef struct {
     const char *app_path;
     int app_kind; /* MODRB_APP_RUBY or MODRB_APP_RACKUP */
     int threads;
-    apr_array_header_t *env; /* of modrb_env_t, in config order */
-    const char *app_dir;     /* RubyAppDir, absolute; NULL: leave it alone */
+    apr_array_header_t *env;  /* of modrb_env_t, in config order */
+    const char *app_dir;      /* RubyAppDir, absolute; NULL: leave it alone */
     const char *app_dir_file; /* where RubyAppDir was set, for errors */
     int app_dir_line;
     const char *temp_dir; /* RubyTempDir, absolute; NULL: APR's temp dir */
@@ -235,8 +235,8 @@ typedef struct {
     int done; /* the worker is finished; without a commit, a failure (status,
                  or 0 for 500) */
     request_rec *r;
-    server_rec *s;    /* r->server, usable after the commit */
-    const char *what; /* "METHOD /uri" in own, for logs after the commit */
+    server_rec *s;        /* r->server, usable after the commit */
+    const char *what;     /* "METHOD /uri" in own, for logs after the commit */
     modrb_input_t *input; /* the request body; released with the record */
     int status;
     apr_time_t queued; /* the whole body was here; RubyTimeout starts */
@@ -334,6 +334,12 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s);
 int modrb_abort_failed(void);
 int modrb_abort_record(server_rec *s, int *n);
 void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild);
+/* Finding 18, mpm_winnt (no-ops elsewhere): a crash ends the child with
+ * APEXIT_CHILDSICK, not the CRT's 3, so httpd starts a new one. _process
+ * (SIGABRT) once in child_init; _thread (SEGV, ILL, FPE) on the VM thread
+ * before ruby_init and on each worker. */
+void modrb_crash_guard_process(void);
+void modrb_crash_guard_thread(void);
 
 /* output.c: the app's stdout and stderr into the error log (finding 29;
  * plain C, no Ruby). child_init calls it before the VM thread exists; the

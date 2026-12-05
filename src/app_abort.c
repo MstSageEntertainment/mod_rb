@@ -26,6 +26,16 @@
  *   the parent's pid, its creation time and the generation, plus a marker
  *   that tells the next generation the restart was mod_rb's. Updates take
  *   a lock file and replace the data file by rename.
+ *
+ * Finding 18 (mpm_winnt): a crash (an access violation, abort(), a fatal
+ * signal) counts the same way. The crash guard makes such a child exit
+ * with APEXIT_CHILDSICK, so mpm_winnt starts a new child instead of
+ * stopping; each child writes its pid into the record and marks it clean
+ * in a pchild cleanup, and the next generation counts a previous child
+ * that is gone without that mark. The precedent is IIS's Rapid-Fail
+ * Protection: restart the worker, stop the app after N crashes in a
+ * window. exit!(3) (or any exit 2, 3, 15) still stops the server: mpm_winnt
+ * decides that before any child of mod_rb's runs.
  */
 
 #include "mod_rb.h"
@@ -42,6 +52,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h> /* SetNamedSecurityInfoW */
+#include <signal.h> /* signal: the crash guard */
 #else
 #include <signal.h> /* kill */
 #include <unistd.h> /* getpid */
@@ -253,7 +264,7 @@ void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
 /* -------------------------------------------------------------- mpm_winnt */
 
 #define MODRB_ABORT_MAGIC 0x4142524dU /* "MRBA" */
-#define MODRB_ABORT_VERSION 1U
+#define MODRB_ABORT_VERSION 2U        /* 2: the child fields (finding 18) */
 
 typedef struct {
     apr_uint32_t magic;
@@ -264,6 +275,10 @@ typedef struct {
     apr_int64_t marker;  /* -1, or the generation that asked for a restart */
     apr_uint32_t failed;
     apr_uint32_t n;
+    apr_uint64_t cpid;   /* the child that took the record last */
+    apr_uint64_t cctime; /* its creation time (FILETIME) */
+    apr_uint32_t clean;  /* it ran its pchild cleanup: no crash */
+    apr_uint32_t pad;
     apr_int64_t at[MODRB_ABORT_MAX + 1]; /* seconds */
     apr_uint32_t sum;                    /* FNV-1a of everything before it */
 } modrb_abort_rec_t;
@@ -279,6 +294,7 @@ static const char *modrb_abort_lockf = NULL; /* never replaced */
 static modrb_abort_key_t modrb_key;
 static int modrb_stale = 0; /* an older generation than the file's */
 static volatile apr_uint32_t modrb_failed = 0;
+static apr_uint64_t modrb_my_ctime; /* this child's creation time */
 
 static apr_uint32_t modrb_fnv(const void *p, apr_size_t n, apr_uint32_t h) {
     const unsigned char *b = p;
@@ -454,6 +470,12 @@ static int modrb_rec_read(modrb_abort_rec_t *r, apr_pool_t *p) {
     rv = apr_file_read_full(f, r, sizeof(*r), &got);
     apr_file_close(f);
 
+    /* An older mod_rb's record: replaced without a warning. */
+    if (got >= 2 * sizeof(apr_uint32_t) && r->magic == MODRB_ABORT_MAGIC &&
+        r->version != MODRB_ABORT_VERSION) {
+        return 0;
+    }
+
     if (got != sizeof(*r) || r->magic != MODRB_ABORT_MAGIC ||
         r->version != MODRB_ABORT_VERSION || r->sum != modrb_rec_sum(r) ||
         r->n > MODRB_ABORT_MAX + 1) {
@@ -521,15 +543,116 @@ static void modrb_unlock(apr_file_t *lf) {
     apr_file_close(lf);
 }
 
+static apr_uint64_t modrb_ft64(const FILETIME *f) {
+    return ((apr_uint64_t)f->dwHighDateTime << 32) | f->dwLowDateTime;
+}
+
+/* Keep the aborts still in the window, add one at now, and set failed past
+ * MODRB_ABORT_MAX. */
+static void modrb_rec_add(modrb_abort_rec_t *r, apr_int64_t now) {
+    apr_uint32_t i, kept = 0;
+
+    for (i = 0; i < r->n; i++) {
+        if (now - r->at[i] < MODRB_ABORT_WINDOW_SEC) {
+            r->at[kept++] = r->at[i];
+        }
+    }
+    if (kept == MODRB_ABORT_MAX + 1) { /* already failed; keep the newest */
+        memmove(&r->at[0], &r->at[1], sizeof(r->at[0]) * MODRB_ABORT_MAX);
+        kept--;
+    }
+    r->at[kept++] = now;
+    r->n = kept;
+
+    if (r->n > MODRB_ABORT_MAX) {
+        r->failed = 1;
+    }
+}
+
+/*
+ * Finding 18: did the child that took the record last end without its
+ * pchild cleanup (a crash: an access violation, abort(), a fatal signal)?
+ * 1 if it's gone and wasn't clean. *code is its exit status; *known is 0
+ * when that can't be read (the pid is gone or reused).
+ */
+static int modrb_prev_child_crashed(const modrb_abort_rec_t *r, DWORD *code,
+                                    int *known) {
+    HANDLE h;
+    FILETIME c, e, kt, ut;
+    int gone = 1;
+
+    *code = 0;
+    *known = 0;
+
+    if (r->cpid == 0 || r->clean) {
+        return 0;
+    }
+
+    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)r->cpid);
+    if (h == NULL) {
+        return 1;
+    }
+
+    if (GetProcessTimes(h, &c, &e, &kt, &ut) && modrb_ft64(&c) == r->cctime) {
+        if (!GetExitCodeProcess(h, code) || *code == STILL_ACTIVE) {
+            gone = 0; /* still running: draining, not crashed */
+        } else {
+            *known = 1;
+        }
+    }
+    CloseHandle(h);
+
+    return gone;
+}
+
+/* A pchild cleanup, registered before the VM starts, so it runs after the
+ * VM's stop: this child ended cleanly, if the record is still its own. */
+static apr_status_t modrb_abort_clean(void *data) {
+    server_rec *s = data;
+    apr_pool_t *p;
+    apr_file_t *lf;
+    modrb_abort_rec_t r;
+    apr_status_t rv;
+
+    apr_pool_create_unmanaged_ex(&p, NULL, NULL);
+
+    if (modrb_lock(&lf, p) == APR_SUCCESS) {
+        if (modrb_rec_read(&r, p) > 0 && r.cpid == GetCurrentProcessId() &&
+            r.cctime == modrb_my_ctime && !r.clean) {
+            r.clean = 1;
+            rv = modrb_rec_write(&r, p);
+            if (rv != APR_SUCCESS) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                             "mod_rb: could not write %s", modrb_abort_data);
+            }
+        }
+        modrb_unlock(lf);
+    }
+
+    apr_pool_destroy(p);
+
+    return APR_SUCCESS;
+}
+
 int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
     apr_pool_t *p;
     apr_file_t *lf;
     modrb_abort_rec_t r;
     apr_status_t rv;
     int got;
+    DWORD code;
+    int known;
 
     modrb_abort_paths(pchild, s);
     modrb_abort_key_now(&modrb_key);
+
+    {
+        FILETIME c, e, kt, ut;
+
+        if (GetProcessTimes(GetCurrentProcess(), &c, &e, &kt, &ut)) {
+            modrb_my_ctime = modrb_ft64(&c);
+        }
+    }
 
     apr_pool_create(&p, pchild);
 
@@ -565,6 +688,24 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
                      "mod_rb: the app abort count (%u in the last %d s) "
                      "carries over mod_rb's own restart",
                      r.n, MODRB_ABORT_WINDOW_SEC);
+    } else if (modrb_key_same_parent(&r, &modrb_key) &&
+               r.gen == modrb_key.gen - 1 &&
+               modrb_prev_child_crashed(&r, &code, &known)) {
+        /* Finding 18: the last child crashed and mpm_winnt started this one
+         * (any exit status but 2, 3 and 15). Counted like an app abort, as
+         * IIS's Rapid-Fail Protection counts a worker process's crashes. */
+        r.gen = modrb_key.gen;
+        r.marker = -1;
+        modrb_rec_add(&r, apr_time_sec(apr_time_now()));
+        ap_log_error(
+            APLOG_MARK, APLOG_ERR, 0, s,
+            "mod_rb: the previous child (pid %lu) ended without a "
+            "clean exit%s; counted as an app abort (%u in the last "
+            "%d s)",
+            (unsigned long)r.cpid,
+            known ? apr_psprintf(p, " (status 0x%lx)", (unsigned long)code)
+                  : "",
+            r.n, MODRB_ABORT_WINDOW_SEC);
     } else if (!modrb_key_same_parent(&r, &modrb_key) ||
                modrb_key.gen > r.gen) {
         /* An admin's restart, stop or start. */
@@ -577,10 +718,18 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
         return 0;
     }
 
+    /* This child takes the record: unclean until its pchild cleanup. */
+    r.cpid = GetCurrentProcessId();
+    r.cctime = modrb_my_ctime;
+    r.clean = 0;
+
     rv = modrb_rec_write(&r, p);
     if (rv != APR_SUCCESS) {
         ap_log_error(APLOG_MARK, APLOG_ERR, rv, s, "mod_rb: could not write %s",
                      modrb_abort_data);
+    } else {
+        apr_pool_cleanup_register(pchild, s, modrb_abort_clean,
+                                  apr_pool_cleanup_null);
     }
 
     modrb_unlock(lf);
@@ -599,7 +748,6 @@ int modrb_abort_record(server_rec *s, int *n) {
     apr_file_t *lf;
     modrb_abort_rec_t r;
     apr_status_t rv;
-    apr_uint32_t i, kept = 0;
 
     *n = 0;
 
@@ -629,22 +777,9 @@ int modrb_abort_record(server_rec *s, int *n) {
         return 0;
     }
 
-    /* Keep the aborts still in the window, then add this one. */
-    for (i = 0; i < r.n; i++) {
-        if (now - r.at[i] < MODRB_ABORT_WINDOW_SEC) {
-            r.at[kept++] = r.at[i];
-        }
-    }
-    if (kept == MODRB_ABORT_MAX + 1) { /* already failed; keep the newest */
-        memmove(&r.at[0], &r.at[1], sizeof(r.at[0]) * MODRB_ABORT_MAX);
-        kept--;
-    }
-    r.at[kept++] = now;
-    r.n = kept;
+    modrb_rec_add(&r, now);
 
-    if (r.n > MODRB_ABORT_MAX) {
-        r.failed = 1;
-    } else {
+    if (!r.failed) {
         /* The next generation is this restart's: it keeps the count. */
         r.marker = modrb_key.gen;
     }
@@ -671,4 +806,38 @@ void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
                  "mod_rb: asking httpd for a new child for the app's restart");
     ap_signal_parent(MODRB_SIGNAL_PARENT_RESTART);
 }
-#endif /* _WIN32 */
+
+/* ------------------------------------------------------- crash guard (18) */
+
+/* The CRT's own end for abort() and a fatal signal is exit status 3,
+ * APEXIT_CHILDINIT, which mpm_winnt reads as "the child can't start" and
+ * answers by stopping the whole server (mpm_winnt.c:849-876). A crash in
+ * the app is the child's, not the server's: end with APEXIT_CHILDSICK
+ * instead, so mpm_winnt starts a new child, and the next child counts the
+ * crash (modrb_abort_child_init). _exit only: nothing else is safe here. */
+static void __cdecl modrb_crash_exit(int sig) {
+    (void)sig;
+    _exit(APEXIT_CHILDSICK);
+}
+
+void modrb_crash_guard_process(void) {
+    /* Process-wide in the UCRT. Before ruby_init, so Ruby keeps it and
+     * calls it after its report (signal.c:1451-1455, error.c:1134). */
+    signal(SIGABRT, modrb_crash_exit);
+}
+
+void modrb_crash_guard_thread(void) {
+    /* Per thread in the UCRT (measured): the VM thread before ruby_init
+     * (Ruby chains to it), and every worker, which Ruby leaves at the
+     * default. */
+    signal(SIGSEGV, modrb_crash_exit);
+    signal(SIGILL, modrb_crash_exit);
+    signal(SIGFPE, modrb_crash_exit);
+}
+#endif                                /* _WIN32 */
+
+#ifndef _WIN32
+/* Unix MPMs already restart a child that dies of a signal. */
+void modrb_crash_guard_process(void) {}
+void modrb_crash_guard_thread(void) {}
+#endif

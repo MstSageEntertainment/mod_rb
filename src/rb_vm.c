@@ -729,8 +729,7 @@ static VALUE modrb_worker_exit(VALUE arg) {
                                : "answered 500");
     } else if (w->exit_reason != NULL) {
         ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
-                     "mod_rb: worker %d exited: %s", w->index,
-                     w->exit_reason);
+                     "mod_rb: worker %d exited: %s", w->index, w->exit_reason);
     } else {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
                      "mod_rb: worker %d exited: ended by Thread#kill or an "
@@ -767,8 +766,7 @@ static void modrb_worker_ignored(modrb_worker_t *w, const char *when) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
                      "mod_rb: worker %d ignored an exception raised into it "
                      "%s: %.*s",
-                     w->index, when, (int)RSTRING_LEN(text),
-                     RSTRING_PTR(text));
+                     w->index, when, (int)RSTRING_LEN(text), RSTRING_PTR(text));
     } else {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
                      "mod_rb: worker %d ignored an exception raised into it "
@@ -852,8 +850,7 @@ static VALUE modrb_pop_body(VALUE arg) {
     modrb_worker_t *w = (modrb_worker_t *)arg;
 
     w->pop_rc = MODRB_POP_INTERRUPTED;
-    rb_thread_call_without_gvl(modrb_queue_pop, w, modrb_queue_unblock,
-                               w->vm);
+    rb_thread_call_without_gvl(modrb_queue_pop, w, modrb_queue_unblock, w->vm);
 
     return Qnil;
 }
@@ -1003,6 +1000,9 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
 /* A worker thread: the request loop, with modrb_worker_exit on any exit. */
 static VALUE modrb_worker_main(void *data) {
+    /* Finding 18: a crash on this thread ends the child as restartable. */
+    modrb_crash_guard_thread();
+
     return rb_ensure(modrb_worker_loop, (VALUE)data, modrb_worker_exit,
                      (VALUE)data);
 }
@@ -1024,14 +1024,14 @@ typedef struct {
  * vm->exited, sw.batch, or pending.
  */
 typedef struct {
-    int live;                   /* worker threads running */
-    int pending_n;              /* slots waiting for a start, oldest first */
+    int live;      /* worker threads running */
+    int pending_n; /* slots waiting for a start, oldest first */
     modrb_worker_t **pending;
     apr_time_t starts[MODRB_RESPAWN_MAX]; /* replacement rate (0 = unused) */
-    apr_time_t deferred_logged; /* last "deferred" crit line */
-    apr_time_t retry_at;        /* after a failed start: not before this */
-    apr_time_t fail_logged;     /* last "could not start" line */
-    int fail_suppressed;        /* failed starts not logged since then */
+    apr_time_t deferred_logged;           /* last "deferred" crit line */
+    apr_time_t retry_at;    /* after a failed start: not before this */
+    apr_time_t fail_logged; /* last "could not start" line */
+    int fail_suppressed;    /* failed starts not logged since then */
     modrb_sup_wait_t sw;
 } modrb_sup_t;
 
@@ -1403,8 +1403,7 @@ static int modrb_start_worker(modrb_vm_t *vm, modrb_sup_t *sup,
     sup->retry_at = now + MODRB_WAIT_TICK;
 
     if (sup->fail_logged == 0 ||
-        now - sup->fail_logged >=
-            apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC)) {
+        now - sup->fail_logged >= apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC)) {
         char what[160];
 
         apr_snprintf(what, sizeof(what),
@@ -1481,13 +1480,12 @@ static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
                 (sup->deferred_logged == 0 ||
                  now - sup->deferred_logged >=
                      apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC))) {
-                ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
-                             "mod_rb: replacing %d Ruby worker(s) deferred: "
-                             "%d replacements in %d s; next in %d s",
-                             sup->pending_n, MODRB_RESPAWN_MAX,
-                             MODRB_RESPAWN_WINDOW_SEC,
-                             (int)apr_time_sec(modrb_next_start(sup->starts) -
-                                               now));
+                ap_log_error(
+                    APLOG_MARK, APLOG_CRIT, 0, vm->s,
+                    "mod_rb: replacing %d Ruby worker(s) deferred: "
+                    "%d replacements in %d s; next in %d s",
+                    sup->pending_n, MODRB_RESPAWN_MAX, MODRB_RESPAWN_WINDOW_SEC,
+                    (int)apr_time_sec(modrb_next_start(sup->starts) - now));
                 sup->deferred_logged = now;
             }
 
@@ -1560,6 +1558,10 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
     /* Threads Ruby creates inside ruby_init inherit this (finding 17). */
     modrb_sig_block_self();
 #endif
+
+    /* Finding 18: before ruby_init, so Ruby's handlers chain to it after
+     * their report. */
+    modrb_crash_guard_thread();
 
     ruby_sysinit(&argc, &argv);
     {

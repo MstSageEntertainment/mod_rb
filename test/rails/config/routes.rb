@@ -61,6 +61,9 @@ Rails.application.routes.draw do
   end
   mount Rack::Files.new(Rails.root.join("tmp", "fixtures").to_s), at: "/heavy/sf/files" # to_path; 206 bodies are each-only
 
+  # Finding 18 (heavy, RBTEST_CRASH=1 only): each kind ends the process
+  get "heavy/crash/:kind", to: "crash#crash" if RbTest::CRASH
+
   # Stage D (heavy, RBTEST_CABLE=1 only): broadcasts through solid_cable
   if RbTest::CABLE
     scope "heavy/cable", controller: "cable", as: "cable" do

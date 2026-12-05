@@ -597,6 +597,61 @@ row "heavy: workers free during three slow 1 GB downloads", heavy: true do
   [r, { mod_rb: { status: 200, max_total: 1.5, check: ->(_) { after[:status] == 200 || "then / gave #{after[:status]}" } },
         puma: { info: true } }]
 end
+# Step 5b: Streaming Bodies (heavy/call/:mode, StreamCallBody behind
+# Rack::Lint). The body responds to call and not to each, so mod_rb calls it
+# with a ModRb::Stream. With --error-log each row also checks that no
+# Rack::Lint::LintError was logged during it. Puma hands such a body the raw
+# socket (a partial hijack: no chunking, the connection is the app's,
+# response.rb:204-245), so these rows are INFO there.
+def call_row(name, path, method: "get", body: nil, headers: {}, split: nil, log: [], **exp)
+  row "heavy: call body, #{name}", heavy: true do
+    off = ERRLOG ? log_size : 0
+    tag = output_tag
+    r = exchange(method, "/heavy/call/#{path}#{path.include?('?') ? '&' : '?'}tag=#{tag}", body: body, headers: headers, split: split,
+                 read_timeout: 20)
+    # The body's close (where Lint checks the close chain) runs after the
+    # response: give it a moment when there is nothing else to wait for.
+    lines = if !(ERRLOG && SERVER == "mod_rb") then []
+            elsif log.empty? then (sleep(0.3); log_since(off))
+            else wait_log(off, log.map { |l| l.sub("TAG", tag) }, 5)
+            end
+    bad = []
+    bad << "LintError logged" if lines.any? { _1.include?("LintError") }
+    log.each { |l| bad << "log lacks #{l.inspect}" unless lines.any? { _1.include?(l.sub("TAG", tag)) } }
+    check = exp.delete(:check)
+    [r, { mod_rb: exp.merge(check: lambda { |x|
+      bad << check.call(x) if check && check.call(x).is_a?(String)
+      bad.empty? || bad.join("; ")
+    }), puma: { info: true } }]
+  end
+end
+call_row "5 writes 0.3 s apart", "steps?n=5&gap=0.3", split: /\n/,
+         status: 200, framing: :chunked, bytes: 35, events: { n: 5, gap: 0.3 }
+call_row "raises after two writes (cut off)", "raise_mid", status: 200, aborted: true, includes: "one\ntwo\n",
+         log: ["streaming aborted after 8 body bytes"]
+call_row "raises before any write (500)", "raise_first", status: 500
+call_row "writes nothing (app's status, Content-Length 0)", "empty?status=202", status: 202, framing: :length, bytes: 0,
+         check: ->(x) { x[:headers]["content-length"] == ["0"] || "content-length #{x[:headers]['content-length'].inspect}" }
+call_row "flush sends the headers first", "flush?gap=1", status: 200, includes: "late", min_total: 1.0,
+         check: ->(x) { x[:ttfb] < 0.5 || "headers after #{x[:ttfb].round(2)}s" }
+call_row "close_write ends the response early", "close_write?gap=1.5", status: 200, bytes: 5, includes: "done",
+         max_total: 1.0, log: ["f5b TAG other thread: ThreadError", "f5b TAG after close_write: IOError"]
+ECHO = Random.new(5).bytes(200_000)
+# Not a form type: Rack::MethodOverride would read the body first (stream.read
+# shares rack.input's position).
+call_row "read echoes a 200 KB body (spooled)", "echo", method: "post", body: ECHO,
+         headers: { "Content-Type" => "application/octet-stream" },
+         status: 200, bytes: ECHO.bytesize, sha256: Digest::SHA256.hexdigest(ECHO)
+# heavy/call/idle has RubyIdleTimeout 1 in the fixture (conf/mod_rb-railstest.conf).
+call_row "gap past RubyIdleTimeout 1 (cut off)", "idle?gap=2", status: 200, aborted: true, includes: "first",
+         max_total: 2.5, log: ["RubyIdleTimeout of 1s exceeded"]
+
+# A close inside a rescue ($! is set there) must not end the body by itself:
+# call returns normally, so the response ends complete with both writes.
+RESCUED = "before\nrescued: heavy/call/rescue: raised and rescued\n"
+call_row "closed inside a rescue, then returns (complete)", "rescue", status: 200, bytes: RESCUED.bytesize,
+         sha256: Digest::SHA256.hexdigest(RESCUED)
+
 # Finding 29: the app's stdout and stderr (heavy/output). With RubyStdout and
 # RubyStderr errorlog each line is one error log entry at rb:notice, prefixed
 # "mod_rb stdout: " / "mod_rb stderr: ", control characters escaped by httpd

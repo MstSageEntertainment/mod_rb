@@ -2,6 +2,8 @@
 
 #include "rb_internal.h"
 
+#include <errno.h>
+
 APLOG_USE_MODULE(rb);
 
 static void modrb_env_set(VALUE env, const char *key, const char *val) {
@@ -603,6 +605,8 @@ static VALUE modrb_input_new(modrb_input_t *in) {
     return obj;
 }
 
+static void modrb_stream_define(VALUE mod);
+
 void modrb_rack_init(void) {
     VALUE mod = rb_define_module("ModRb");
 
@@ -626,6 +630,8 @@ void modrb_rack_init(void) {
     rb_define_method(modrb_input_class, "external_encoding",
                      modrb_input_external_encoding, 0);
     rb_gc_register_address(&modrb_input_class);
+
+    modrb_stream_define(mod);
 }
 
 /*
@@ -649,6 +655,15 @@ static void modrb_commit(modrb_call_ctx_t *ctx, int eof) {
     }
 }
 
+/* After the commit: RubyIdleTimeout counts again from now. */
+static void modrb_idle_restart(modrb_call_ctx_t *ctx) {
+    if (ctx->idle_secs > 0) {
+        apr_atomic_set64(
+            &ctx->dl->at,
+            (apr_uint64_t)(apr_time_now() + apr_time_from_sec(ctx->idle_secs)));
+    }
+}
+
 /* The supervisor raised ModRb::Timeout and the app rescued it (Rails' error
  * pages rescue Exception): the request fails all the same. */
 static void modrb_raise_if_timed_out(modrb_call_ctx_t *ctx) {
@@ -661,28 +676,27 @@ static void modrb_raise_if_timed_out(modrb_call_ctx_t *ctx) {
 }
 
 /*
- * each's block: one chunk of the body into the channel (step 5a). The bytes
- * are copied into a malloc'd chunk, so the app may reuse its String. Before
- * the commit the chunk is only queued, and the response starts with the
- * first chunk after MODRB_COMMIT_BYTES are queued (the one-chunk lookahead,
- * so the window is 64 KB plus one chunk), or with the first chunk of a body
- * that isn't finite (modrb_run_app). After it, the worker first waits for room
- * (without the GVL, the deadline stopped: a slow client is httpd's Timeout's
- * business), and each chunk moves the idle deadline on. If the client is
- * gone, the chunk raises IOError into the app, which ends its each; close
- * still runs.
+ * One piece of the body into the channel (step 5a): each's chunks and a
+ * stream's writes (step 5b). The bytes are copied into a malloc'd chunk, so
+ * the app may reuse its String. Before the commit the chunk is only queued,
+ * and the response starts with the first chunk after MODRB_COMMIT_BYTES are
+ * queued (the one-chunk lookahead, so the window is 64 KB plus one chunk), or
+ * with the first chunk of a body that isn't finite (modrb_run_app; a stream
+ * never is). After it, the worker first waits for room (without the GVL, the
+ * deadline stopped: a slow client is httpd's Timeout's business), and each
+ * chunk moves the idle deadline on. If the client is gone, the chunk raises
+ * into the app (IOError for each, which ends its each; Errno::EPIPE for a
+ * stream, as a socket would); close still runs.
  */
-static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
-    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)ctxv;
+static void modrb_put(modrb_call_ctx_t *ctx, VALUE s, int stream) {
     modrb_req_t *req = ctx->req;
-    VALUE s = rb_obj_as_string(chunk);
     long len = RSTRING_LEN(s);
     modrb_chunk_t *c;
 
     modrb_raise_if_timed_out(ctx);
 
     if (len == 0) {
-        return Qnil;
+        return;
     }
 
     /* The one-chunk lookahead: a finite body that already holds
@@ -709,24 +723,273 @@ static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
     }
 
     if (modrb_chan_put(req, c) == MODRB_PUT_GONE) {
+        char msg[96];
+
         ctx->client_gone = 1;
-        rb_raise(rb_eIOError, "client went away after %lld body bytes",
-                 (long long)ctx->sent);
+        apr_snprintf(msg, sizeof(msg), "client went away after %lld body bytes",
+                     (long long)ctx->sent);
+        if (stream) {
+            rb_syserr_fail(EPIPE, msg);
+        }
+        rb_raise(rb_eIOError, "%s", msg);
     }
 
     ctx->sent += len;
 
     if (ctx->committed) {
-        if (ctx->idle_secs > 0) {
-            apr_atomic_set64(&ctx->dl->at,
-                             (apr_uint64_t)(apr_time_now() +
-                                            apr_time_from_sec(ctx->idle_secs)));
-        }
+        modrb_idle_restart(ctx);
     } else if (!ctx->finite) {
         modrb_commit(ctx, 0);
     }
+}
+
+/* each's block. */
+static VALUE modrb_body_chunk(RB_BLOCK_CALL_FUNC_ARGLIST(chunk, ctxv)) {
+    modrb_put((modrb_call_ctx_t *)ctxv, rb_obj_as_string(chunk), 0);
 
     return Qnil;
+}
+
+/*
+ * Step 5b: the stream a Streaming Body's call gets (Rack 3, SPEC.rdoc:248-252:
+ * a body that responds to call and not to each). It writes into the same
+ * channel as each (modrb_put), so the commit, backpressure, RubyIdleTimeout
+ * and a failure after the commit are the same as for an each-only body.
+ *
+ * - write/<<: the first non-empty write commits; the client sees each write
+ *   as it is made. flush before any write commits with no data, so the
+ *   headers go out (modrb_chan_flush); after that it does nothing, because
+ *   every chunk already goes out with a FLUSH.
+ * - close_write ends the body: the client has the whole response while call
+ *   goes on. The idle deadline keeps running from there, so an app can't
+ *   hold the worker forever afterwards; a failure then is only logged. A
+ *   close while an exception is on its way out doesn't end the body (see
+ *   modrb_stream_close_write). If call returns with the write side open,
+ *   the body ends then; if it wrote nothing, that is the app's status with
+ *   Content-Length 0.
+ * - read is rack.input's read (the same object, so they share the position):
+ *   the request body was read whole before the app was called (finding 30),
+ *   so there is nothing to read from the client.
+ * - The stream works only during call, and only on the worker's thread (and
+ *   its fibers): another thread gets ThreadError, and any use after call has
+ *   returned IOError, so nothing can reach the request once it is finished.
+ *   (Cross-thread writes are a later item.)
+ */
+typedef struct {
+    modrb_call_ctx_t *ctx; /* NULL once call has returned */
+    VALUE thread;          /* the worker's Thread */
+    int rd_closed;
+    int wr_closed;
+} modrb_stream_t;
+
+static VALUE modrb_stream_class;
+
+static void modrb_stream_mark(void *p) {
+    modrb_stream_t *s = p;
+
+    rb_gc_mark(s->thread);
+}
+
+static size_t modrb_stream_memsize(const void *p) {
+    return sizeof(modrb_stream_t);
+}
+
+static const rb_data_type_t modrb_stream_type = {
+    "ModRb::Stream",
+    {modrb_stream_mark, RUBY_TYPED_DEFAULT_FREE, modrb_stream_memsize},
+    NULL,
+    NULL,
+    RUBY_TYPED_FREE_IMMEDIATELY};
+
+static modrb_stream_t *modrb_stream_raw(VALUE self) {
+    return rb_check_typeddata(self, &modrb_stream_type);
+}
+
+/* The stream while call runs, on the worker's thread; raises otherwise. */
+static modrb_stream_t *modrb_stream_live(VALUE self) {
+    modrb_stream_t *s = modrb_stream_raw(self);
+
+    if (s->ctx == NULL) {
+        rb_raise(rb_eIOError, "closed stream (the body's call has returned)");
+    }
+
+    if (rb_thread_current() != s->thread) {
+        rb_raise(rb_eThreadError,
+                 "a ModRb::Stream can only be used from the thread that "
+                 "called the body (or its fibers)");
+    }
+
+    return s;
+}
+
+/* The body ends here (close_write, or call returned with it open). */
+static void modrb_stream_end_body(modrb_call_ctx_t *ctx) {
+    modrb_raise_if_timed_out(ctx);
+
+    if (ctx->committed) {
+        modrb_chan_end(ctx->req);
+        modrb_idle_restart(ctx);
+    } else {
+        /* Nothing written: the app's status with Content-Length 0. */
+        modrb_commit(ctx, 1);
+    }
+
+    ctx->body_ended = 1;
+}
+
+static VALUE modrb_stream_write(int argc, VALUE *argv, VALUE self) {
+    modrb_stream_t *s = modrb_stream_live(self);
+    long total = 0;
+    int i;
+
+    if (s->wr_closed) {
+        rb_raise(rb_eIOError, "not opened for writing");
+    }
+
+    for (i = 0; i < argc; i++) {
+        VALUE str = rb_obj_as_string(argv[i]);
+
+        modrb_put(s->ctx, str, 1);
+        total += RSTRING_LEN(str);
+        RB_GC_GUARD(str);
+    }
+
+    return LONG2NUM(total);
+}
+
+static VALUE modrb_stream_append(VALUE self, VALUE str) {
+    modrb_stream_write(1, &str, self);
+
+    return self;
+}
+
+static VALUE modrb_stream_flush(VALUE self) {
+    modrb_stream_t *s = modrb_stream_live(self);
+    modrb_call_ctx_t *ctx = s->ctx;
+
+    if (s->wr_closed) {
+        rb_raise(rb_eIOError, "not opened for writing");
+    }
+
+    modrb_raise_if_timed_out(ctx);
+
+    if (!ctx->committed) {
+        modrb_commit(ctx, 0);
+        modrb_chan_flush(ctx->req);
+    }
+
+    return self;
+}
+
+static VALUE modrb_stream_read(int argc, VALUE *argv, VALUE self) {
+    modrb_stream_t *s = modrb_stream_live(self);
+
+    if (s->rd_closed) {
+        rb_raise(rb_eIOError, "not opened for reading");
+    }
+
+    return rb_funcallv(s->ctx->input, rb_intern("read"), argc, argv);
+}
+
+static VALUE modrb_stream_close_read(VALUE self) {
+    modrb_stream_t *s = modrb_stream_raw(self);
+
+    if (s->ctx != NULL) {
+        modrb_stream_live(self);
+        s->rd_closed = 1;
+    }
+
+    return Qnil;
+}
+
+/*
+ * Apps close the stream in an ensure (Rack's own examples do), so a close
+ * while an exception is on its way out ($! set) only closes the write side:
+ * the body doesn't end, and the failure cuts the response off as it would
+ * for each. Otherwise close_write ends the body now.
+ */
+static VALUE modrb_stream_close_write(VALUE self) {
+    modrb_stream_t *s = modrb_stream_raw(self);
+
+    if (s->ctx != NULL) {
+        modrb_stream_live(self);
+
+        if (!s->wr_closed) {
+            s->wr_closed = 1;
+
+            /* $!, not rb_errinfo(): inside a Ruby ensure the exception on
+             * its way out is in the frame (what $! reads), not in the
+             * thread's errinfo (measured). */
+            if (NIL_P(rb_gv_get("$!"))) {
+                modrb_stream_end_body(s->ctx);
+            }
+        }
+    }
+
+    return Qnil;
+}
+
+static VALUE modrb_stream_close(VALUE self) {
+    modrb_stream_close_read(self);
+    modrb_stream_close_write(self);
+
+    return Qnil;
+}
+
+static VALUE modrb_stream_closed_p(VALUE self) {
+    modrb_stream_t *s = modrb_stream_raw(self);
+
+    return (s->ctx == NULL || (s->rd_closed && s->wr_closed)) ? Qtrue : Qfalse;
+}
+
+static void modrb_stream_define(VALUE mod) {
+    modrb_stream_class = rb_define_class_under(mod, "Stream", rb_cObject);
+
+    rb_undef_alloc_func(modrb_stream_class);
+    rb_define_method(modrb_stream_class, "read", modrb_stream_read, -1);
+    rb_define_method(modrb_stream_class, "write", modrb_stream_write, -1);
+    rb_define_method(modrb_stream_class, "<<", modrb_stream_append, 1);
+    rb_define_method(modrb_stream_class, "flush", modrb_stream_flush, 0);
+    rb_define_method(modrb_stream_class, "close", modrb_stream_close, 0);
+    rb_define_method(modrb_stream_class, "close_read", modrb_stream_close_read,
+                     0);
+    rb_define_method(modrb_stream_class, "close_write",
+                     modrb_stream_close_write, 0);
+    rb_define_method(modrb_stream_class, "closed?", modrb_stream_closed_p, 0);
+    rb_gc_register_address(&modrb_stream_class);
+}
+
+static VALUE modrb_stream_call(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+
+    return rb_funcall(ctx->body, rb_intern("call"), 1, ctx->stream);
+}
+
+/* rb_ensure's ensure function, C only: once call has returned (or raised,
+ * or a kill unwinds it) the stream no longer reaches the request. */
+static VALUE modrb_stream_invalidate(VALUE arg) {
+    modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
+    modrb_stream_t *s = RTYPEDDATA_DATA(ctx->stream);
+
+    s->ctx = NULL;
+    s->rd_closed = 1;
+    s->wr_closed = 1;
+
+    return Qnil;
+}
+
+/* A Streaming Body: call(stream) under the deadline; the caller ends the
+ * body if the app left it open. */
+static void modrb_run_stream(modrb_call_ctx_t *ctx) {
+    modrb_stream_t *s;
+
+    ctx->stream = TypedData_Make_Struct(modrb_stream_class, modrb_stream_t,
+                                        &modrb_stream_type, s);
+    s->ctx = ctx;
+    s->thread = rb_thread_current();
+
+    rb_ensure(modrb_stream_call, (VALUE)ctx, modrb_stream_invalidate,
+              (VALUE)ctx);
 }
 
 /* Step 5c: modrb_file_open without the GVL (opening a file may block). */
@@ -831,8 +1094,11 @@ static int modrb_file_response(modrb_call_ctx_t *ctx, int status) {
     } else {
         VALUE p;
 
+        /* to_path is each's alternative (SPEC.rdoc:238), so a Streaming
+         * Body (no each, step 5b) is always called. */
         if (roots == NULL || status != HTTP_OK || partial ||
-            !rb_respond_to(ctx->body, rb_intern("to_path"))) {
+            !rb_respond_to(ctx->body, rb_intern("to_path")) ||
+            !rb_respond_to(ctx->body, rb_intern("each"))) {
             return 0;
         }
 
@@ -956,11 +1222,28 @@ static VALUE modrb_run_app(VALUE arg) {
      * reach the client as they are produced instead of waiting for 64 KB.
      * Only respond_to?: to_ary itself would close the body (:246).
      */
-    ctx->finite = rb_respond_to(ctx->body, rb_intern("to_ary")) ||
-                  rb_respond_to(ctx->body, rb_intern("to_path"));
+    /* Step 5b: a body with each is an Enumerable Body even if it also has
+     * call (SPEC.rdoc:232); only one without each is a Streaming Body. */
+    if (rb_respond_to(ctx->body, rb_intern("each"))) {
+        ctx->finite = rb_respond_to(ctx->body, rb_intern("to_ary")) ||
+                      rb_respond_to(ctx->body, rb_intern("to_path"));
 
-    rb_block_call(ctx->body, rb_intern("each"), 0, NULL, modrb_body_chunk,
-                  (VALUE)ctx);
+        rb_block_call(ctx->body, rb_intern("each"), 0, NULL, modrb_body_chunk,
+                      (VALUE)ctx);
+    } else if (rb_respond_to(ctx->body, rb_intern("call"))) {
+        modrb_run_stream(ctx);
+
+        if (ctx->body_ended) {
+            /* close_write: the response is complete; a timeout the app
+             * swallowed afterwards is still logged. */
+            modrb_raise_if_timed_out(ctx);
+            RB_GC_GUARD(triple);
+            return Qtrue;
+        }
+    } else {
+        rb_raise(rb_eTypeError, "Rack body must respond to each or call (%s)",
+                 rb_obj_classname(ctx->body));
+    }
 
     modrb_raise_if_timed_out(ctx);
 
@@ -1091,6 +1374,8 @@ static VALUE modrb_call_app_body(VALUE arg) {
     ctx->finite = 0;
     ctx->committed = 0;
     ctx->client_gone = 0;
+    ctx->body_ended = 0;
+    ctx->stream = Qnil;
     ctx->sent = 0;
 
     /* RubyTimeout counts from the end of the request body to the commit. */

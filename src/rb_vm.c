@@ -924,8 +924,10 @@ static VALUE modrb_worker_loop(VALUE arg) {
         ctx.app = modrb_app;
         ctx.input = Qnil;
         ctx.close_err = Qnil;
+        ctx.stream = Qnil;
         ctx.committed = 0;
         ctx.client_gone = 0;
+        ctx.body_ended = 0;
         ctx.refused = 0;
         ctx.sent = 0;
 
@@ -952,9 +954,15 @@ static VALUE modrb_worker_loop(VALUE arg) {
             } else if (ctx.committed) {
                 char what[320];
 
+                /* Step 5b: after a stream's close_write the client already
+                 * has the whole response. */
                 apr_snprintf(what, sizeof(what),
-                             "streaming aborted after %" APR_OFF_T_FMT
-                             " body bytes (%s)",
+                             ctx.body_ended
+                                 ? "the app failed after its body ended "
+                                   "(%" APR_OFF_T_FMT
+                                   " body bytes, response complete; %s)"
+                                 : "streaming aborted after %" APR_OFF_T_FMT
+                                   " body bytes (%s)",
                              ctx.sent, req->what);
                 modrb_log_exception(vm->s, what);
             } else {

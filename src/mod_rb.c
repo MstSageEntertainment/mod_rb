@@ -1492,10 +1492,14 @@ static int modrb_send_body(request_rec *r, modrb_req_t *req) {
 
         /* The worker signals every chunk and the end; the tick is only a
          * safety net. */
-        while (req->head == NULL && !req->eof && !req->broken && !req->done) {
+        while (req->head == NULL && !req->eof && !req->broken && !req->done &&
+               !req->flush) {
             apr_thread_cond_timedwait(req->cond, req->mutex, MODRB_WAIT_TICK);
         }
 
+        /* An app's flush (step 5b) needs no data: the FLUSH below sends
+         * the headers. */
+        req->flush = 0;
         list = req->head;
         req->head = NULL;
         req->tail = NULL;

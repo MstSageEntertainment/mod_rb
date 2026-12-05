@@ -138,6 +138,13 @@ void modrb_refusal_note(server_rec *s, modrb_refusal_t why) {
         return;
     }
 
+    /* The VM's server, as the supervisor and the flushes log, so the
+     * refusal lines stay in one log even if a vhost gets its own ErrorLog;
+     * the request's server only when there is no VM (no app loaded). */
+    if (modrb_vm != NULL) {
+        s = modrb_vm->s;
+    }
+
     /* Finding 33: the one error line was logged when the app failed; each
      * refused request only at debug. */
     if (why == MODRB_REFUSE_FAILED) {
@@ -432,6 +439,17 @@ void modrb_chan_commit(modrb_req_t *req, int status, int eof) {
 void modrb_chan_end(modrb_req_t *req) {
     apr_thread_mutex_lock(req->mutex);
     req->eof = 1;
+    apr_thread_cond_broadcast(req->cond);
+    apr_thread_mutex_unlock(req->mutex);
+}
+
+/* Step 5b: a streaming body's flush after the commit. Every chunk already
+ * goes out with a FLUSH; this makes the handler pass one even when nothing
+ * is queued, so a committed response's headers reach the client before its
+ * first byte. */
+void modrb_chan_flush(modrb_req_t *req) {
+    apr_thread_mutex_lock(req->mutex);
+    req->flush = 1;
     apr_thread_cond_broadcast(req->cond);
     apr_thread_mutex_unlock(req->mutex);
 }

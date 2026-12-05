@@ -1,5 +1,6 @@
 # Each route names the Rack body kind it produces, because that decides how
-# mod_rb sends it (finite: to_ary or to_path; stream: each only).
+# mod_rb sends it (finite: to_ary or to_path; stream: each only; call: a
+# Streaming Body, call(stream) without each).
 Rails.application.routes.draw do
   root "pages#index"                                          # finite (template)
 
@@ -39,6 +40,7 @@ Rails.application.routes.draw do
     get "huge_data/:mb", action: :huge_data                   # finite (send_data), up to 1 GB
     get "huge_file/:mb", action: :huge_file                   # finite (send_file), up to 1 GB
     get "finite_raise/:kb", to: FiniteRaiseBody               # finite (to_ary), raises after its first chunk
+    match "call/:mode", to: Rack::Lint.new(StreamCallBody), via: %i[get post] # call (step 5b), behind Rack::Lint
     get "sse_long", to: "heavy_stream#sse_long"               # stream (Live), no time cap
     get "live_kill", to: "heavy_stream#live_kill"             # stream (Live) that never ends
     get "reload_token"                                        # changes on each reload

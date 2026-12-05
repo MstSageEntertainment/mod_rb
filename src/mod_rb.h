@@ -250,6 +250,8 @@ typedef struct {
     int broken;      /* failed after the commit: the handler truncates */
     int client_gone; /* sending failed: the worker's next chunk raises */
     int wake;        /* modrb_chan_unblock: end the worker's space wait */
+    int flush; /* step 5b: the app flushed; the handler passes a FLUSH even
+                  with nothing queued, so the headers go out */
     /* Step 5c: the response body is this file (to_path or X-Sendfile under
      * RubySendfileRoot), opened in r->pool by the worker before the commit,
      * which then commits with eof; the handler sends it with file buckets.
@@ -304,6 +306,7 @@ void *modrb_chan_wait_room(void *data);
 void modrb_chan_unblock(void *data);
 void modrb_chan_commit(modrb_req_t *req, int status, int eof);
 void modrb_chan_end(modrb_req_t *req);
+void modrb_chan_flush(modrb_req_t *req);
 void modrb_chan_free(modrb_chunk_t *c);
 
 /* mod_rb.c: a file response under RubySendfileRoot (step 5c; plain C, no

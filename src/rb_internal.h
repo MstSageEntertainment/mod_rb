@@ -63,11 +63,15 @@ typedef struct {
     VALUE input;     /* rack.input (ModRb::Input), closed when the call ends */
     VALUE body;      /* Qundef until the app has returned a body */
     VALUE close_err; /* close's error while another was in flight, or Qnil */
+    VALUE stream;    /* step 5b: the ModRb::Stream of a call body, or Qnil */
     int status;      /* the app's status, once validated */
     int idle_secs;   /* RubyIdleTimeout in seconds; 0 = none */
     int finite;      /* the body responds to to_ary or to_path */
     int committed;   /* the response has started (modrb_chan_commit) */
-    int client_gone; /* a chunk found the client gone (IOError raised) */
+    int client_gone; /* a chunk found the client gone (IOError raised; a
+                        stream's write raises Errno::EPIPE) */
+    int body_ended;  /* step 5b: the stream's close_write ended the body
+                        while call goes on; a later failure only logs */
     int refused;     /* mod_rb refused the response itself (an X-Sendfile it
                         can't send) and logged why; req->status says how */
     apr_off_t sent;  /* body bytes handed to the channel */

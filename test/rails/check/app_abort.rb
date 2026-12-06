@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Finding 33, one app-abort cycle (RBTEST_CABLE=1 apps only):
 #   ruby test/rails/check/app_abort.rb BASE ERROR_LOG [--route R] [--after S] [--wait S]
 # POSTs BASE/heavy/cable/R (default thread_abort: a thread with

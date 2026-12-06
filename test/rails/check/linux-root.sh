@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # v1 gate item 8 step 2 (and items 9, 10): the Linux rows with a root parent
 # and children as modrb-test, under event and prefork. Run from a WSL terminal:
 #

@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /*
  * mod_rb - request records and the queue: the Apache side of the hand-off
  * to the Ruby workers. No Ruby headers: this file includes mod_rb.h only.

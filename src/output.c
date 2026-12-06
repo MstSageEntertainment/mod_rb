@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /*
  * mod_rb - finding 29: the app's stdout and stderr, captured into httpd's
  * error log. Apache side: no Ruby headers (mod_rb.h only).

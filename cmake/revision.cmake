@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # mod_rb (v1 gate item 12): writes modrb_build.h with the Subversion revision
 # of the source tree, at every build (cmake -P, from the modrb_revision
 # target). The file is rewritten only when its contents change, so builds

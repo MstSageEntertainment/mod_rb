@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # bench.rb: the mod_rb benchmark driver (v1 gate item 4).
 #   ruby bench.rb win|linux [--dry] [--setups A,B,C,P,D] [--routes rack,hello,...]
 #        [--conc 1,3,12,48] [--rounds N] [--warm S] [--run S] [--setup-warm S] [--tag NAME]

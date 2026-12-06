@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Copy the working copy's test/rails to WSL's own filesystem for the benchmark.
 set -e
 export PATH="$HOME/.local/share/mise/installs/ruby/4.0.9/bin:/usr/bin:/bin"

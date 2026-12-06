@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /*
  * mod_rb - the Apache side's header: config, request records, the queue and
  * the supervisor's state. No Ruby headers here. Everything that touches the

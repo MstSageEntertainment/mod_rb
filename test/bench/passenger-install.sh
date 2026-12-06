@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Passenger into a private GEM_HOME (mise's shared Ruby untouched); no sudo.
 set -e
 export PATH="$HOME/.local/share/mise/installs/ruby/4.0.9/bin:$HOME/opt/httpd-2.4.69/bin:/usr/bin:/bin"

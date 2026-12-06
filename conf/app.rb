@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # A minimal Rack application: an object responding to #call.
 lambda do |env|
   sleep 5

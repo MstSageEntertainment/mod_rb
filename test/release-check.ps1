@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # mod_rb release check (v1 gate item 10): the gate before a tag, repeatable
 # by anyone. Builds, checks the format, the Ruby C API boundary and the
 # exports, runs the rows on the Windows fixture (also under Rack::Lint), the

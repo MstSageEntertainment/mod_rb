@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 W=$(readlink -f "$(dirname "$(readlink -f "$0")")/../../conf")
 # httpd -t on every WSL variant; Passenger's version; the app copy's source.
 export BENCH_CONF=$W BENCH_OUT=/tmp/bench-check; mkdir -p $BENCH_OUT

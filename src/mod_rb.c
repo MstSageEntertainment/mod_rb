@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /* mod_rb - run Rack applications in-process in Apache. */
 
 #include "mod_rb.h"

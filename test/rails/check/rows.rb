@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Rows for the mod_rb test app: one request (or a short flow) per feature,
 # each with its expected result. Plain Ruby, no gems, HTTP/1.1 (Net::HTTP).
 #

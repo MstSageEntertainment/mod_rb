@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /*
  * mod_rb - the Ruby side's internal header. Only rb_vm.c and rb_rack.c
  * include it: everything that touches the Ruby C API lives in those two

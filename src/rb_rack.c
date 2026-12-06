@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /* mod_rb - the Rack protocol: request environment, response, body. */
 
 #include "rb_internal.h"

@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /* mod_rb's Windows version resource (v1 gate item 12): file Properties and
  * (Get-Item mod_rb.so).VersionInfo show the version and the revision. */
 #include <winver.h>

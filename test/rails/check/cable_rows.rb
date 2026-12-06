@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Stage D: Action Cable rows through the front.
 #   ruby test/rails/check/cable_rows.rb BASE [--origin O] [--only RE] [--idle S]
 #        [--inapp URL] [--cable-pidfile F --cable-start CMD]

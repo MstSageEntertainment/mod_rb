@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Start and stop the 8095 console fixture (conf/mod_rb-railstest.conf, the
 # build's module). Dot-source it: . test\rails\check\fixture.ps1
 # Used by win-crash.ps1 and test\release-check.ps1. Never touches a service.

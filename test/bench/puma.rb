@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Puma config for the benchmark (setups C and P; bench.rb passes it with -C).
 # Threads, bind and environment come from the command line; this file only
 # sets keep-alive to

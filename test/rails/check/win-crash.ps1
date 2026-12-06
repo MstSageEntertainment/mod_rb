@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Finding 18 on Windows (v1 gate item 7): the crash rows, one fresh 8095
 # fixture per kind (-D CRASH: heavy/crash/:kind), then a crash while the app
 # loads (-D CRASH_LOAD). Prints PASS/FAIL lines; exits 1 on any FAIL.

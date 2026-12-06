@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Stage D, the abort_on_exception row (finding 33), RBTEST_CABLE=1 apps only:
 #   ruby test/rails/check/thread_abort.rb BASE [AFTER]
 # BASE is the app's root URL (…/rbtest). Prints statuses and timings only.

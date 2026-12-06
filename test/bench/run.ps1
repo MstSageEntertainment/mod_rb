@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # The mod_rb benchmark (v1 gate item 4): Windows, then WSL, never overlapping.
 # Each run opens with its CHECK block and ends with its tables; results go to
 # C:\var\log\mod_rb-bench. Default: the lean matrix (rack and hello at c=3

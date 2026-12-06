@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # slowup.rb URL SECONDS [CLIENTS] [MB] [KIB_PER_S]: CLIENTS clients (default 3)
 # POST MB MiB (default 8) each to URL at KIB_PER_S KiB/s (default 256), one
 # after another, until SECONDS have passed; then prints one JSON line with

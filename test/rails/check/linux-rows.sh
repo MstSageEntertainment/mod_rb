@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # v1 gate item 8: build mod_rb on Linux and run every row of the Rails test
 # app against conf/mod_rb-railstest-linux.conf under one MPM, then the crash
 # rows (one fresh instance each) and item 9's crash counting rows. Prints

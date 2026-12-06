@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /*
  * mod_rb - its version (v1 gate item 12). The one place the version is set;
  * the build adds the Subversion revision (build/modrb_build.h, written by

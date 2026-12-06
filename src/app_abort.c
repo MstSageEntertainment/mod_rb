@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /*
  * mod_rb - finding 33: the app's abort counter and the child's restart.
  * Apache side: no Ruby headers (mod_rb.h only).

@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 MstSage Entertainment */
+
 /* mod_rb - Ruby VM thread: startup, request dispatch, shutdown */
 
 #include "rb_internal.h"

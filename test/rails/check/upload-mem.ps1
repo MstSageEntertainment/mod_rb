@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MstSage Entertainment
+
 # Peak memory of the server process for one raw upload through heavy/raw
 # (finding 30). Windows only; run from any directory.
 #   test\rails\check\upload-mem.ps1 -Server mod_rb|puma -Mb 100|1024 [-Installed]

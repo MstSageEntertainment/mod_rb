@@ -1,0 +1,234 @@
+# Deploying mod_rb
+
+This guide is for running an app on mod_rb in production. It assumes the
+module is installed ([Windows](install-windows.md), [Linux](install-linux.md))
+and uses the [directives](directives.md).
+
+## 1. One httpd instance per app, behind a front
+
+Run each app in its own httpd instance, listening on a loopback address, with
+a front httpd that terminates TLS and proxies to it:
+
+```apache
+# Front (the public httpd)
+<Location "/myapp">
+    ProxyPass        "http://127.0.0.1:8200/myapp"
+    ProxyPassReverse "http://127.0.0.1:8200/myapp"
+    MaxRanges none
+</Location>
+```
+
+```apache
+# The app's instance
+Listen 127.0.0.1:8200
+LoadModule rb_module modules/mod_rb.so
+RubyApp    /srv/myapp/config.ru
+RubyAppDir /srv/myapp
+<Location "/myapp">
+    RubyHandler On
+    Require all granted
+</Location>
+```
+
+Why a separate instance:
+
+- **An app restart stays inside the instance.** With `RubyAppAbort restart`
+  (the default), an app that ends the Ruby VM gets a new child process. In a
+  shared httpd that child would also carry other modules and sites:
+  - on worker/event it waits up to 30 seconds for its other connections and
+    cuts what is left;
+  - its exit skips the child pool's cleanups, so `BufferedLogs` entries can
+    be lost and mod_dbd connections close uncleanly;
+  - the app's requests get 503 while it drains.
+
+  An instance that holds only the app avoids all of this.
+- **Its own settings:** one app per instance is how mod_rb is built (one Ruby
+  VM per child, server-level `RubyApp`). The app also gets its own service
+  account, environment and limits.
+
+**`MaxRanges none` on every proxied Location.** The front's byterange filter
+ignores a response's `Accept-Ranges` and would turn the app's small 200 into
+a 206 for any request with a `Range` header. The instance still answers
+ranges itself for files (`RubySendfileRoot`).
+
+**Mounted under a path.** SCRIPT_NAME is the `<Location>`'s path, but Rails
+builds asset URLs from `relative_url_root`, not from SCRIPT_NAME. Set:
+
+```apache
+RubyEnv RAILS_RELATIVE_URL_ROOT /myapp
+```
+
+## 2. The service and its account
+
+### Windows
+
+Each instance is its own service, running as its own virtual account:
+
+```powershell
+httpd.exe -k install -n myapp -f C:\etc\myapp\httpd.conf
+sc.exe config myapp obj= "NT SERVICE\myapp"
+sc.exe config myapp start= delayed-auto
+```
+
+- **No password:** a virtual account takes none; leave `password=` out.
+- **One account per service.** A service can't run as another service's
+  virtual account (`sc config` fails with 1057). A companion service, such
+  as a job runner, gets its own account.
+- **Start order:** Automatic (Delayed Start) brings the instance up after the
+  Automatic services (the front httpd, the database), in practice. For a
+  strict order, use `sc.exe config myapp depend= Tcpip/httpd/mysql` with your
+  service names.
+- **`LoadFile`** Ruby's DLL in the instance's config: the account has no Ruby
+  on PATH.
+- **The abort counter:** the account needs write access to httpd's
+  `DefaultRuntimeDir` (by default `logs\`, which httpd also uses for its pid
+  file). mod_rb keeps its abort counter there.
+
+### Linux
+
+- httpd starts as root and runs its children as `User`/`Group`. Give each
+  instance its own account where you can.
+- Use your init system's unit for each instance, with its own config
+  (`httpd -f`) and pid file.
+
+## 3. Files and permissions
+
+- **The release folder:** deploy an export of a committed revision, owned by
+  administrators (root), readable by the service account. Not a working copy
+  someone edits.
+- **Writable by the service account:** the app's `tmp/` and `log/` (and
+  `storage/` for Rails' disk service) only.
+- **`RubyTempDir`:** a directory writable only by the service account and
+  administrators. On Windows the spool files take the directory's access
+  list and their names are predictable: the access list is the protection.
+- **`RubySendfileRoot`:** list only the directories the app really sends
+  files from. A junction or symbolic link that leads out of a root is
+  refused.
+- **The installation itself** (httpd, its modules including `mod_rb.so`,
+  Ruby and its gems): owned by administrators, read-only for the service
+  accounts, so a compromised app can't replace code that runs with the
+  instance's secrets.
+
+## 4. Bundler
+
+- **Frozen bundle:** `RubyEnv BUNDLE_FROZEN true`, with the gems installed
+  ahead of time (`BUNDLE_PATH`).
+- **Every platform in `Gemfile.lock`, with checksums.** A lock without the
+  server's platform, or with empty checksums, makes Bundler rewrite it at
+  boot, which fails for an account that can't write the app. Run these where
+  the lock is kept, and commit the lock:
+
+  ```bash
+  bundle lock --add-platform x86_64-linux
+  bundle lock --add-checksums
+  ```
+
+  Run `bundle lock --add-checksums` again after every Gemfile change.
+- **Optional Gemfile groups** (`group :x, optional: true`) are not loaded
+  unless the environment asks: `RubyEnv BUNDLE_WITH x`.
+- **The Gemfile lookup stays in the app's directory:** `BUNDLE_GEMFILE`, or
+  `gems.rb`/`Gemfile` next to `config.ru`. mod_rb never searches parent
+  directories.
+
+## 5. Secrets
+
+- **Pass secrets with `RubyPassEnv` only,** from a `Define` or from a `.env`
+  file loaded by mod_dotenv:
+
+  ```apache
+  DotEnv /etc/myapp/.env
+  RubyPassEnv SECRET_KEY_BASE
+  RubyPassEnv DATABASE_PASSWORD
+  ```
+
+- **Never `RubyEnv X "${SECRET}"`:** httpd keeps the expanded line, and
+  mod_info's `/server-info?config` shows it.
+- **Protect the `.env` file:** readable by the service account, owned by
+  administrators. `RubyPassEnv` lines must come after the line that supplies
+  their source.
+- **What mod_rb logs:** variable names and config file:line, never values.
+  The one exception is the Gemfile path in the config.ru startup notice.
+  Don't run `httpd -S` or `-D DUMP_RUN_CFG` where others can read the
+  output: they print `Define` values.
+
+## 6. Logging
+
+- **The app's output goes to the error log by default:** stdout and stderr
+  go to the instance's error log as `mod_rb stdout:` / `mod_rb stderr:`
+  lines (`RubyStdout`, `RubyStderr`, `RubyOutputLevel`). A Rails app that
+  logs to STDOUT in production is therefore logged.
+- **Rails' own log file:** to keep it separate, point Rails' logger at a file
+  in `log/` instead.
+- **Log rotation:** the error log's is httpd's (e.g. a piped logger). A
+  Rails log file needs its own rotation.
+
+## 7. Outgoing TLS from Ruby (Windows)
+
+Ruby's OpenSSL on Windows has no certificate store of its own, so HTTPS calls
+from the app fail certificate verification. Point it at a CA bundle:
+
+```apache
+RubyEnv SSL_CERT_FILE "C:/opt/ssl/ca-bundle.crt"
+```
+
+## 8. Timeouts and limits
+
+- **`RubyTimeout`** (default 30 s): from the end of the request body to the
+  start of the response. A request that waits longer than this for a worker
+  thread gets 503; an app that is too slow gets 500.
+- **`RubyIdleTimeout`:** the longest gap while a response streams. Streaming
+  apps (server-sent events) need it above their keep-alive interval, or 0.
+- **Uploads:** mod_rb reads the whole body before calling the app. Slow
+  clients are stopped by mod_reqtimeout (`RequestReadTimeout`, 408). Large
+  bodies are limited by `LimitRequestBody` (413) and spooled to
+  `RubyTempDir` past `RubyInputMemory`.
+- **`RubyThreads`:** size it for the app's IO waits. Ruby's VM lock runs one
+  thread at a time, and on Windows the single child is the whole instance.
+
+## 9. App aborts and crashes
+
+- **`RubyAppAbort restart`** (the default) gets a new child process when the
+  app ends the Ruby VM.
+- **A crash** (segfault, `abort`) gets a new child too, and counts the same
+  way.
+- **Past 5 in 600 seconds the app is failed:** its locations answer 503 until
+  an administrator restarts httpd. The error log says so in one line.
+
+So a crash loop doesn't restart the app forever: watch for that line.
+
+## 10. WebSockets and Action Cable
+
+mod_rb has no `rack.hijack`, so WebSockets can't be served by the app inside
+httpd. Run Action Cable (or any WebSocket server) as its own server behind
+the front, and proxy only its path to it:
+
+```apache
+<Location "/cable">
+    ProxyPass "http://127.0.0.1:8300/cable" upgrade=websocket
+</Location>
+```
+
+**Size the front for the WebSockets.** On httpd 2.4 every proxied WebSocket
+holds one front worker thread for its whole life (both mod_proxy_http's
+`upgrade=websocket` and mod_proxy_wstunnel; there is no asynchronous tunnel
+in 2.4). So the limit is:
+
+- Windows: `ThreadsPerChild`;
+- event and worker: `MaxRequestWorkers`;
+- prefork: one process per WebSocket.
+
+Allow for the expected number of open WebSockets plus normal traffic.
+
+## 11. Upgrading mod_rb
+
+1. Build the new module.
+2. Stop every instance that loads it, install, and run `httpd -t` on each
+   config.
+3. Start them again.
+4. Check the version line in each error log:
+
+   ```
+   mod_rb 1.0.0 (r123), built <date> with <compiler>
+   ```
+
+`ModRb::VERSION` and `ModRb::REVISION` give the same from inside the app.

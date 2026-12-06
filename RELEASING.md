@@ -1,0 +1,154 @@
+# Releasing mod_rb
+
+mod_rb is kept in Subversion. In the commands below, `^/` is the repository
+root.
+
+## Version scheme
+
+- **`src/version.h`** is the one place the version is set
+  (`MODRB_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `MODRB_VERSION_SUFFIX`).
+- **The revision:** at every build, `cmake/revision.cmake` adds the
+  Subversion revision of the source tree to `build/modrb_build.h`:
+  - `64`: a clean single revision;
+  - `64M`: local changes;
+  - `63:64`: a mixed working copy;
+  - `unknown`: an export, or no `svnversion`.
+- **A `-dev` suffix** marks a development build, never a release; the
+  revision tells such builds apart. Only a tag has no suffix.
+
+The version shows in three places. It is never in the `Server` header,
+because httpd's default `ServerTokens Full` would advertise it to every
+client.
+
+- **The startup notice** in the error log, from the parent:
+  `mod_rb 1.0.0-dev (r64), built <date> with <compiler>`.
+- **`ModRb::VERSION` and `ModRb::REVISION`:** frozen Strings, defined before
+  the app loads.
+- **On Windows, the DLL's version resource:**
+  - FileVersion and ProductVersion `1.0.0-dev r64`;
+  - numeric `1.0.0.64`;
+  - flags: prerelease for a suffix, private build for a modified, mixed or
+    unknown tree.
+
+## Branches
+
+**Until v1.0.0** everything is committed to trunk, at `1.0.0-dev`.
+
+**After v1.0.0:**
+
+- `trunk`: production releases only. It holds the last released version
+  (`1.0.0`), or the next patch with `-dev` (`1.0.1-dev`) while a fix is being
+  prepared.
+- `branches/develop`: active development, at the next feature release with
+  `-dev` (`1.1.0-dev`).
+- `branches/features/<name>`: one branch per piece of work, copied from
+  develop and merged back into it.
+- `tags/vX.Y.Z`: copied from trunk only, never changed afterwards.
+
+## The release check
+
+`test/release-check.ps1` is the gate for every tag:
+
+```powershell
+pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR]
+```
+
+It runs these steps, one at a time:
+
+| Step | What it checks |
+|---|---|
+| preflight | a clean working copy and the toolchain; with `-Tag`, also no version suffix and a single clean revision |
+| build | no warnings; the DLL's ProductVersion matches `version.h` and `svnversion` |
+| format | the sources match `.clang-format` |
+| boundary | the Ruby C API stays in `rb_vm.c` and `rb_rack.c` |
+| exports | the module exports `rb_module` only |
+| rows-win | the test app's rows on Windows, plus the startup version line |
+| lint-win | the rows under `Rack::Lint` |
+| crash-win | crash counting on Windows |
+| linux-event, linux-prefork | the rows on Linux under both MPMs |
+
+Then it prints a `sudo` command for `test/rails/check/linux-root.sh`: the
+Linux rows with a root parent and an unprivileged `User`, under both MPMs.
+Run that command, then feed its output back:
+
+```powershell
+pwsh -File test\release-check.ps1 -RootResult <file>
+```
+
+This also checks that the root run was made on the same revision. The exit
+codes:
+
+- 0: every step passed;
+- 1: any step failed;
+- 2: only the root run is missing.
+
+The script assumes the project's test machine: a WSL distribution named
+`archlinux` for the Linux steps, results under `C:\var\log\mod_rb-release\`,
+and a machine-wide timing lock. Adjust those before using it elsewhere.
+
+## Tagging v1.0.0 (from trunk, once)
+
+1. **Set the version:** `MODRB_VERSION_SUFFIX ""` in `src/version.h`; commit
+   "Version 1.0.0".
+2. **Release check** on that revision: `release-check.ps1 -Tag`, then the
+   root run and `-RootResult`. Every step must pass; keep the run's results
+   folder.
+3. **Tag:**
+
+   ```
+   svn copy ^/trunk@<rev> ^/tags/v1.0.0 -m "Tag v1.0.0"
+   ```
+
+4. **Open develop:**
+
+   ```
+   svn copy ^/trunk ^/branches/develop -m "Branch develop from v1.0.0"
+   svn switch ^/branches/develop
+   ```
+
+   Set the version to `1.1.0-dev`; commit "develop is 1.1.0-dev". Trunk
+   stays at `1.0.0`.
+5. **Record** the tag, its revision, the release-check folder and each
+   platform's module hash.
+
+## Day-to-day work after v1.0.0
+
+1. **Start a piece of work:**
+
+   ```
+   svn copy ^/branches/develop ^/branches/features/<name> -m "Feature <name> from develop"
+   svn switch ^/branches/features/<name>
+   ```
+
+   Commit there. While the branch lives, keep it current with
+   `svn merge ^/branches/develop`.
+2. **When it is done,** in a develop working copy:
+   - `svn merge ^/branches/features/<name>`;
+   - build, run the release check;
+   - commit "Merge feature <name> into develop";
+   - `svn delete ^/branches/features/<name>`.
+3. **Small changes** that need no branch may go straight to develop.
+
+## A feature release (e.g. 1.1.0)
+
+1. **Merge develop into trunk:** in a trunk working copy,
+   `svn merge ^/branches/develop`. In `src/version.h` take the release
+   version, `1.1.0` with suffix `""`. Commit "Merge develop into trunk for
+   1.1.0".
+2. **Release check** on that trunk revision: `-Tag` plus the root run. Every
+   step must pass.
+3. **Tag:** `svn copy ^/trunk@<rev> ^/tags/v1.1.0 -m "Tag v1.1.0"`.
+4. **Develop:** set `1.2.0-dev` on develop; commit. Record as for v1.0.0.
+
+## A fix to a release (e.g. 1.0.1)
+
+1. **On trunk** (or a short branch copied from trunk and merged back into
+   it): set `1.0.1-dev` first, make the fix, build and check, commit.
+2. **Release:**
+   - set the suffix to `""` (`1.0.1`); commit "Version 1.0.1";
+   - `release-check.ps1 -Tag` plus the root run;
+   - `svn copy ^/trunk@<rev> ^/tags/v1.0.1 -m "Tag v1.0.1"`.
+3. **Merge back into develop:** in a develop working copy,
+   `svn merge ^/trunk` (or `-c` the fix's revisions). Keep develop's own
+   version in `src/version.h` (`1.x.0-dev`). Build, run the release check,
+   commit "Merge 1.0.1 fixes into develop".

@@ -23,6 +23,14 @@ class HeavyController < ApplicationController
     render plain: "touched\n"
   end
 
+  # Finding 34: the env keys request headers became (HTTP_*, CONTENT_*), so
+  # a row can check that a header name with "_" doesn't override one with
+  # "-" (X_Forwarded_For vs X-Forwarded-For).
+  def header_env
+    keys = request.env.keys.grep(/\A(?:HTTP_|CONTENT_)/).sort
+    render json: keys.to_h { |k| [k, request.env[k].to_s] }
+  end
+
   # Finding 29: tagged lines on the process's stdout and stderr, so a row
   # can find each one in the server's log: puts, $stderr, a Logger on
   # STDOUT (Rails' production logger), control characters, a line written

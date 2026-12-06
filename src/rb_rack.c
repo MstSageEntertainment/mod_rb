@@ -44,6 +44,24 @@ static void modrb_env_headers(VALUE env, request_rec *r) {
             continue;
         }
 
+        /* Finding 34: only letters, digits and '-', as httpd's CGI
+         * environment (http2env, util_script.c:68-81). Otherwise
+         * X_Forwarded_For would land on HTTP_X_FORWARDED_FOR and override
+         * the header a front proxy set. */
+        for (p = e[i].key; *p != '\0'; p++) {
+            if (!apr_isalnum(*p) && *p != '-') {
+                break;
+            }
+        }
+
+        if (*p != '\0') {
+            ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
+                          "mod_rb: request header %s not passed to the app: "
+                          "invalid name (as httpd's CGI environment)",
+                          ap_escape_logitem(r->pool, e[i].key));
+            continue;
+        }
+
         key = apr_pstrcat(r->pool, "HTTP_", e[i].key, NULL);
 
         for (p = key + 5; *p != '\0'; p++) {

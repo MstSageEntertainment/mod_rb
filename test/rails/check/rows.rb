@@ -666,6 +666,23 @@ RESCUED = "before\nrescued: heavy/call/rescue: raised and rescued\n"
 call_row "closed inside a rescue, then returns (complete)", "rescue", status: 200, bytes: RESCUED.bytesize,
          sha256: Digest::SHA256.hexdigest(RESCUED)
 
+# Finding 34: a header name with "_" must not reach the env, or
+# X_Forwarded_For would override the X-Forwarded-For a front set (the later
+# one won). httpd's CGI environment and nginx drop such names too. A raw
+# socket, because Net::HTTP would send both spellings as one header.
+row "heavy: request header names with \"_\" stay out of the env", heavy: true do
+  r = raw_exchange("GET #{BASE.path}/heavy/headers HTTP/1.1\r\nHost: #{BASE.host}\r\nConnection: close\r\n" \
+                   "X-Forwarded-For: 10.0.0.1\r\nX_Forwarded_For: 6.6.6.6\r\nX_Modrb_Probe: u\r\n" \
+                   "Content_Type: evil\r\nX-Modrb-Dash: d\r\n\r\n", wait: 20)
+  j = (JSON.parse(r[:body].to_s) rescue {})
+  bad = []
+  bad << "HTTP_X_FORWARDED_FOR=#{j['HTTP_X_FORWARDED_FOR'].inspect}" unless j["HTTP_X_FORWARDED_FOR"] == "10.0.0.1"
+  bad << "HTTP_X_MODRB_PROBE present" if j.key?("HTTP_X_MODRB_PROBE")
+  bad << "HTTP_CONTENT_TYPE present" if j.key?("HTTP_CONTENT_TYPE")
+  bad << "HTTP_X_MODRB_DASH missing" unless j["HTTP_X_MODRB_DASH"] == "d"
+  [r, { status: 200, puma: { info: true }, check: ->(_) { bad.empty? || bad.join("; ") } }]
+end
+
 # Finding 29: the app's stdout and stderr (heavy/output). With RubyStdout and
 # RubyStderr errorlog each line is one error log entry at rb:notice, prefixed
 # "mod_rb stdout: " / "mod_rb stderr: ", control characters escaped by httpd

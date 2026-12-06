@@ -51,6 +51,11 @@ ignores a response's `Accept-Ranges` and would turn the app's small 200 into
 a 206 for any request with a `Range` header. The instance still answers
 ranges itself for files (`RubySendfileRoot`).
 
+**Headers the front sets stay the front's.** Request header names with
+anything other than letters, digits and `-` are not passed to the app (as
+httpd's CGI environment and nginx do), so a client's `X_Forwarded_For` can't
+override the `X-Forwarded-For` the front added.
+
 **Mounted under a path.** SCRIPT_NAME is the `<Location>`'s path, but Rails
 builds asset URLs from `relative_url_root`, not from SCRIPT_NAME. Set:
 

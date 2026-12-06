@@ -47,6 +47,7 @@ Rails.application.routes.draw do
     get "reload_token"                                        # changes on each reload
     get "reload_touch"                                        # forces the next reload
     get "output"                                              # finding 29: writes to stdout and stderr
+    get "headers", action: :header_env                        # finding 34: env keys of the request headers (render json)
     post "upload", to: "uploads#upload"
     post "raw", to: "uploads#raw"
     post "raw_fail", to: "uploads#raw_fail"                  # reads, then raises/kills/sleeps

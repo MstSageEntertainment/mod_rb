@@ -53,8 +53,8 @@ $LintKnown = @(
     'heavy: raw body, chunked 50 MB', 'heavy: upload slower than RubyTimeout')
 $AbortRow = 'heavy: app output before an abort (RubyAppAbort restart)'
 
-# The version in src/version.h ("1.0.0-dev"; suffix "-dev" or ""), and the
-# build's stamp for a revision: "1.0.0-dev r63" or "1.0.0-dev revision unknown".
+# The version in src/version.h ("0.13.0-dev"; suffix "-dev" or ""), and the
+# build's stamp for a revision: "0.13.0-dev r72" or "0.13.0-dev revision unknown".
 function Get-ModRbVersion {
     $v = @{}
     Get-Content "$Root\src\version.h" | ForEach-Object {

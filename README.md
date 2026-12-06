@@ -77,7 +77,7 @@ With a `Gemfile` (or `gems.rb`) next to `config.ru`, mod_rb loads
 the Ruby that mod_rb was built against.
 
 At startup the error log names the version:
-`mod_rb 1.0.0-dev (r64), built <date> with <compiler>`. The app can read it
+`mod_rb 0.13.0-dev (r72), built <date> with <compiler>`. The app can read it
 as `ModRb::VERSION` and `ModRb::REVISION`.
 
 ## Documentation

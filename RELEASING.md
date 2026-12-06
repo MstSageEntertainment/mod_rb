@@ -15,24 +15,39 @@ root.
   - `unknown`: an export, or no `svnversion`.
 - **A `-dev` suffix** marks a development build, never a release; the
   revision tells such builds apart. Only a tag has no suffix.
+- **Semantic versioning:** after v1.0.0, MAJOR for breaking changes, MINOR
+  for new features (performance work included), PATCH for fixes only.
+- **Before v1.0.0** the version is `0.y.z`:
+  - y counts the finished items of the v1 gate (the list of what v1 must
+    have);
+  - z stays 0, because a patch fixes a released version;
+  - trunk carries the coming minor with `-dev` (`0.13.0-dev` while the
+    13th item is open);
+  - when that item is finished, trunk is released and tagged as `0.y.0`
+    ([below](#releasing-a-0y-version-before-v100));
+  - v1.0.0 is tagged once the whole gate is met.
+
+  Versions before `0.13.0` were never tagged, and no tags are made for them
+  afterwards.
 
 The version shows in three places. It is never in the `Server` header,
 because httpd's default `ServerTokens Full` would advertise it to every
 client.
 
 - **The startup notice** in the error log, from the parent:
-  `mod_rb 1.0.0-dev (r64), built <date> with <compiler>`.
+  `mod_rb 0.13.0-dev (r72), built <date> with <compiler>`.
 - **`ModRb::VERSION` and `ModRb::REVISION`:** frozen Strings, defined before
   the app loads.
 - **On Windows, the DLL's version resource:**
-  - FileVersion and ProductVersion `1.0.0-dev r64`;
-  - numeric `1.0.0.64`;
+  - FileVersion and ProductVersion `0.13.0-dev r72`;
+  - numeric `0.13.0.72`;
   - flags: prerelease for a suffix, private build for a modified, mixed or
     unknown tree.
 
 ## Branches
 
-**Until v1.0.0** everything is committed to trunk, at `1.0.0-dev`.
+**Until v1.0.0** everything is committed to trunk, at the next `0.y.0-dev`.
+The `0.y.0` tags are copied from trunk.
 
 **After v1.0.0:**
 
@@ -86,9 +101,33 @@ The script assumes the project's test machine: a WSL distribution named
 `archlinux` for the Linux steps, results under `C:\var\log\mod_rb-release\`,
 and a machine-wide timing lock. Adjust those before using it elsewhere.
 
+## Releasing a 0.y version (before v1.0.0)
+
+When a v1 gate item is finished, after its last commit:
+
+1. **Set the version:** in `src/version.h`, drop the suffix (`""`), so
+   `0.13.0-dev` becomes `0.13.0` when the 13th item closes; commit
+   "Version 0.13.0".
+2. **Release check** on that revision: `release-check.ps1 -Tag`, then the
+   root run and `-RootResult`. Every step must pass; keep the run's results
+   folder.
+3. **Tag:**
+
+   ```
+   svn copy ^/trunk@<rev> ^/tags/v0.13.0 -m "Tag v0.13.0"
+   ```
+
+4. **Trunk:** set the next minor with `-dev` (`0.14.0-dev`); commit "Trunk
+   is 0.14.0-dev".
+5. **Record** the tag, its revision, the release-check folder and each
+   platform's module hash.
+
+The item that completes the gate is released as v1.0.0 instead (below).
+
 ## Tagging v1.0.0 (from trunk, once)
 
-1. **Set the version:** `MODRB_VERSION_SUFFIX ""` in `src/version.h`; commit
+1. **Set the version:** in `src/version.h`, `MODRB_VERSION_MAJOR 1`,
+   `_MINOR 0`, `_PATCH 0` and `MODRB_VERSION_SUFFIX ""`; commit
    "Version 1.0.0".
 2. **Release check** on that revision: `release-check.ps1 -Tag`, then the
    root run and `-RootResult`. Every step must pass; keep the run's results

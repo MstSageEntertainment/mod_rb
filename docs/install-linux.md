@@ -133,7 +133,7 @@ sets `AllowOverride` still looks for `.htaccess` in every parent directory.
 
 1. `httpd -t`, then start httpd.
 2. The error log shows the parent's version line
-   (`mod_rb 1.0.0-dev (r64), built ... with gcc ...`), and for each child:
+   (`mod_rb 0.13.0-dev (r72), built ... with gcc ...`), and for each child:
    - `mod_rb: environment set: ...` (names only);
    - `working directory set to ...`;
    - `large request bodies are spooled to ...`;

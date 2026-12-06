@@ -8,7 +8,7 @@
 #   MODRB_REVISION      "63", "63M" (local changes), "62:63" (mixed), or
 #                       "unknown" (an export, or no svnversion)
 #   MODRB_REVISION_NUM  the last revision number, 0 if unknown (VERSIONINFO)
-#   MODRB_VERSION_FULL  "1.0.0-dev r63" / "1.0.0-dev revision unknown"
+#   MODRB_VERSION_FULL  "0.13.0-dev r72" / "0.13.0-dev revision unknown"
 #   MODRB_VERSION_FLAGS 0, or VS_FF_PRERELEASE|VS_FF_PRIVATEBUILD bits
 find_program(SVNVERSION svnversion)
 set(rev "unknown")

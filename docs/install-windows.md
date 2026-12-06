@@ -40,7 +40,7 @@ Checks:
 
 ```powershell
 dumpbin /nologo /exports build\mod_rb.so            # rb_module only
-(Get-Item build\mod_rb.so).VersionInfo.ProductVersion  # e.g. 1.0.0-dev r64
+(Get-Item build\mod_rb.so).VersionInfo.ProductVersion  # e.g. 0.13.0-dev r72
 ```
 
 The version shows the release (`1.0.0`) or a development build with its
@@ -95,7 +95,7 @@ RubyAppDir "C:/srv/myapp"
 2. Start httpd. The error log shows, from the parent:
 
    ```
-   mod_rb 1.0.0-dev (r64), built <date> with MSVC <version>
+   mod_rb 0.13.0-dev (r72), built <date> with MSVC <version>
    mod_rb: Ruby API 4.0.0, runtime 4.0.9
    ```
 

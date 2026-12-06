@@ -87,8 +87,10 @@ def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 # events (arrival times of "\n\n"-terminated events or lines, see split:).
 # pace: seconds to sleep after each segment read (a slow client).
 # base: another mount of the app (default BASE).
+# http: an open Net::HTTP connection to reuse (keep-alive: under prefork the
+# same child answers every request on it); otherwise one connection per call.
 def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, jar: nil, split: nil, read_timeout: 60,
-             pace: nil, base: BASE)
+             pace: nil, base: BASE, http: nil)
   uri = URI("#{base}#{path}")
   req = Net::HTTP.const_get(method.capitalize).new(uri)
   headers.each { |k, v| req[k] = v }
@@ -107,9 +109,8 @@ def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, 
   t0 = now
   # max_retries 0: Net::HTTP would otherwise send an idempotent request again
   # after a read timeout, and a row must be exactly one request.
-  Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", read_timeout: read_timeout,
-                  max_retries: 0) do |http|
-    http.request(req) do |res|
+  run = lambda do |conn|
+    conn.request(req) do |res|
       r[:ttfb] = now - t0
       r[:status] = res.code.to_i
       r[:headers] = res.to_hash
@@ -134,6 +135,12 @@ def exchange(method, path, headers: {}, body: nil, body_stream: nil, form: nil, 
         r[:aborted] = true
       end
     end
+  end
+  if http
+    run.call(http)
+  else
+    Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", read_timeout: read_timeout,
+                    max_retries: 0) { |conn| run.call(conn) }
   end
   finish(r, d, t0, jar)
 rescue EOFError, Errno::ECONNRESET, Errno::ECONNABORTED, Net::ReadTimeout => e
@@ -762,8 +769,9 @@ end
 # Finding 35: rack.errors kept past its request (a global; a thread). The
 # late line must be logged once at server level, naming the request the
 # object came from; before the finding 35 fix it went through the freed
-# request record
-# (and could name another request). Puma ($stderr), or no --error-log: INFO.
+# request record (and could name another request). Keep and use go over one
+# keep-alive connection, so prefork's one child per connection holds the
+# global for both. Puma ($stderr), or no --error-log: INFO.
 [["kept in a global, written by a later request", "errors_keep", "late"],
  ["written from a thread after the response", "errors_thread", "thread"]].each do |name, action, word|
   row "heavy: rack.errors #{name}", heavy: true do
@@ -771,8 +779,10 @@ end
     tag = output_tag
     off = log_size
     if action == "errors_keep"
-      exchange("get", "/heavy/errors_keep")
-      r = exchange("get", "/heavy/errors_use?tag=#{tag}")
+      r = Net::HTTP.start(BASE.host, BASE.port, read_timeout: 60, max_retries: 0) do |conn|
+        exchange("get", "/heavy/errors_keep", http: conn)
+        exchange("get", "/heavy/errors_use?tag=#{tag}", http: conn)
+      end
     else
       r = exchange("get", "/heavy/errors_thread?tag=#{tag}")
     end

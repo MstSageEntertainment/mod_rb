@@ -305,6 +305,17 @@ row "env: SCRIPT_NAME and URLs", get: "/env", status: 200, check: lambda { |r|
   next "root_url #{j['root_url'].inspect}" unless j["root_url"].to_s.end_with?("#{prefix}/")
   true
 }
+# Item 12: ModRb::VERSION and ModRb::REVISION, and with --error-log the
+# startup line "mod_rb VERSION (rREVISION)" for them. Puma has no ModRb: INFO.
+row "version: ModRb::VERSION, REVISION and the startup line", get: "/version", status: 200, puma: { info: true },
+    check: lambda { |r|
+  j = json_of(r)
+  next "VERSION #{j['version'].inspect}" unless j["version"].to_s.match?(/\A\d+\.\d+\.\d+(-[a-z]+)?\z/)
+  next "REVISION #{j['revision'].inspect}" unless j["revision"].to_s.match?(/\A(\d+(:\d+)?[MSP]*|unknown)\z/)
+  next true unless ERRLOG
+  line = "mod_rb #{j['version']} (#{j['revision'] == 'unknown' ? 'revision unknown' : "r#{j['revision']}"})"
+  File.binread(ERRLOG).include?(line) || "log lacks #{line.inspect}"
+}
 row "redirect to a path", get: "/redirect/path", status: 302,
     check: ->(r) { (r[:headers]["location"]&.first.to_s.end_with?("#{prefix}/env")) || "location #{r[:headers]['location'].inspect}" }
 row "redirect to a URL", get: "/redirect/url", status: 302,

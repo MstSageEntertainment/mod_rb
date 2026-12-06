@@ -610,6 +610,12 @@ static void modrb_stream_define(VALUE mod);
 void modrb_rack_init(void) {
     VALUE mod = rb_define_module("ModRb");
 
+    /* Item 12: before the app loads, so config.ru can read them too. */
+    rb_define_const(mod, "VERSION",
+                    rb_obj_freeze(rb_usascii_str_new_cstr(MODRB_VERSION)));
+    rb_define_const(mod, "REVISION",
+                    rb_obj_freeze(rb_usascii_str_new_cstr(MODRB_REVISION)));
+
     modrb_errors_class = rb_define_class_under(mod, "Errors", rb_cObject);
 
     rb_undef_alloc_func(modrb_errors_class);

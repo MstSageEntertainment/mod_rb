@@ -36,9 +36,27 @@ ruby_config(RUBY_VERSION_STR  ruby_version)
 
 message(STATUS "Ruby ${RUBY_VERSION_STR} headers: ${RUBY_HDR_DIR}")
 
+if(WIN32)
+  enable_language(RC)
+  set(MODRB_RC src/mod_rb.rc)
+endif()
+
 add_library(mod_rb MODULE src/mod_rb.c src/req_queue.c src/app_abort.c
-                          src/output.c src/mod_rb.h
-                          src/rb_vm.c src/rb_rack.c src/rb_internal.h)
+                          src/output.c src/mod_rb.h src/version.h
+                          src/rb_vm.c src/rb_rack.c src/rb_internal.h
+                          ${MODRB_RC})
+
+# Item 12: the Subversion revision, read at every build (not only at
+# configure time) into build/modrb_build.h; rewritten only when it changes.
+add_custom_target(modrb_revision
+    COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_SOURCE_DIR}"
+            "-DOUT=${CMAKE_BINARY_DIR}/modrb_build.h"
+            -P "${CMAKE_SOURCE_DIR}/cmake/revision.cmake"
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/modrb_build.h"
+    COMMENT "mod_rb revision"
+    VERBATIM)
+add_dependencies(mod_rb modrb_revision)
+target_include_directories(mod_rb PRIVATE "${CMAKE_BINARY_DIR}")
 
 set_target_properties(mod_rb PROPERTIES
     PREFIX      ""

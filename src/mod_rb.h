@@ -24,6 +24,9 @@
 #include "util_filter.h"
 #include "apr_buckets.h"
 
+#include "version.h"
+#include "modrb_build.h" /* MODRB_REVISION, written at build time */
+
 extern module AP_MODULE_DECLARE_DATA rb_module;
 
 #define MODRB_THREADS_DEFAULT 4

@@ -24,6 +24,7 @@ Rails.application.routes.draw do
   get "form", to: "pages#form"
   post "form", to: "pages#form_submit"
   get "env", to: "pages#env_info", as: :env_info
+  get "version", to: "pages#version_info"                    # finite (render json)
 
   # Benchmark (test/bench); bench/rack is answered in config.ru, before Rails
   get "bench/hello", to: "bench#hello"                       # finite (render plain)

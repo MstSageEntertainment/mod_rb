@@ -79,4 +79,12 @@ class PagesController < ApplicationController
       server: request.env["SERVER_SOFTWARE"].to_s[0, 80]
     }
   end
+
+  # Item 12: the server's ModRb::VERSION and ModRb::REVISION (nil elsewhere).
+  def version_info
+    render json: {
+      version: defined?(ModRb::VERSION) ? ModRb::VERSION : nil,
+      revision: defined?(ModRb::REVISION) ? ModRb::REVISION : nil
+    }
+  end
 end

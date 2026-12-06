@@ -5,14 +5,15 @@
 # with a root parent needs sudo, so it prints that command; feed its output
 # back with -RootResult.
 #
-#   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Out DIR]
+#   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR]
 #   pwsh -File test\release-check.ps1 -RootResult C:\var\log\mod_rb-release\<run>\linux-root.txt
 #
 # Steps: preflight build format boundary exports rows-win lint-win crash-win
 #        linux-event linux-prefork (+ linux-root through -RootResult)
 # Results: C:\var\log\mod_rb-release\r<rev>-<yyyymmdd-HHmm>\ (each step's log,
 # results.json, summary.md). Exit 0 all passed, 1 any FAIL, 2 only the root
-# run missing.
+# run missing. -Tag: the check for a release (src/version.h without a suffix,
+# a clean single-revision working copy; the vault's "mod_rb release").
 #
 # Rules: reads and runs only; no install, no service, no svn update. Ports
 # 8095 (Windows) and 8123 (WSL) only; never 80, 8100 or 8101. Takes the
@@ -24,6 +25,7 @@ param(
     [string[]]$Skip = @(),
     [switch]$NoWsl,
     [switch]$AllowDirty,
+    [switch]$Tag,
     [string]$Out,
     [string]$RootResult
 )
@@ -47,6 +49,17 @@ $LintKnown = @(
     'input 114689 B (chunked)', 'input 344064 B (chunked)', 'input rewind (memory)', 'input rewind (spooled)',
     'heavy: raw body, chunked 50 MB', 'heavy: upload slower than RubyTimeout')
 $AbortRow = 'heavy: app output before an abort (RubyAppAbort restart)'
+
+# The version in src/version.h ("1.0.0-dev"; suffix "-dev" or ""), and the
+# build's stamp for a revision: "1.0.0-dev r63" or "1.0.0-dev revision unknown".
+function Get-ModRbVersion {
+    $v = @{}
+    Get-Content "$Root\src\version.h" | ForEach-Object {
+        if ($_ -match '^#define MODRB_VERSION_(MAJOR|MINOR|PATCH|SUFFIX)\s+"?([^"]*)"?') { $v[$Matches[1]] = $Matches[2].Trim() }
+    }
+    @{ version = "$($v.MAJOR).$($v.MINOR).$($v.PATCH)$($v.SUFFIX)"; suffix = $v.SUFFIX }
+}
+function Get-RevLabel([string]$Rev) { if ($Rev -match '^\d+(:\d+)?[MSP]*$') { "r$Rev" } else { 'revision unknown' } }
 
 # --- results -----------------------------------------------------------------
 $Results = [ordered]@{}
@@ -201,6 +214,13 @@ $Steps['preflight'] = {
         $dirty = "working copy not clean ($($script:Rev); $(($st | ForEach-Object { ($_ -split '\s+', 2)[1] }) -join ', '))"
         if (-not $AllowDirty) { $bad += $dirty }
     }
+    $ver = Get-ModRbVersion
+    $script:Version = $ver.version
+    if ($Tag) {
+        if ($ver.suffix) { $bad += "-Tag: src/version.h has the suffix '$($ver.suffix)' (a tag has none)" }
+        if ($script:Rev -notmatch '^\d+$') { $bad += "-Tag: the working copy is r$($script:Rev), not one clean revision" }
+        if ($AllowDirty) { $bad += '-Tag and -AllowDirty together' }
+    }
     $cl = "$env:VCToolsVersion"
     if (-not $cl.StartsWith('14.44')) { $bad += "MSVC $cl, not 14.44" }
     if (Get-NetTCPConnection -LocalPort 8095 -State Listen -ErrorAction SilentlyContinue) { $bad += 'port 8095 in use' }
@@ -208,7 +228,7 @@ $Steps['preflight'] = {
         $w = @(wsl.exe -d archlinux -- ss -ltnH 2>&1 | Where-Object { "$_" -match ':8123\s' })
         if ($w) { $bad += 'port 8123 in use in WSL' }
     }
-    $d = "r$($script:Rev), MSVC $cl, ruby $((ruby -e 'print RUBY_VERSION').Trim()), httpd $(((& $FxHttpd -v) -match 'version' -replace '.*Apache/(\S+).*', '$1'))"
+    $d = "mod_rb $($script:Version)$(if ($Tag) { ' (tag check)' }), r$($script:Rev), MSVC $cl, ruby $((ruby -e 'print RUBY_VERSION').Trim()), httpd $(((& $FxHttpd -v) -match 'version' -replace '.*Apache/(\S+).*', '$1'))"
     if ($dirty -and $AllowDirty) { $d += "; ALLOWED: $dirty" }
     if ($bad) { @{ status = 'FAIL'; detail = ($bad -join '; ') } } else { @{ status = 'PASS'; detail = $d } }
 }
@@ -216,9 +236,14 @@ $Steps['preflight'] = {
 $Steps['build'] = {
     $o = Invoke-Logged 'build' { cmake --build "$Root\build" }
     $warn = @($o | Select-String -Pattern '\bwarning\b|\berror\b|FAILED')
+    $code = $LASTEXITCODE
     $h = (Get-FileHash "$Root\build\mod_rb.so").Hash.Substring(0, 16)
-    if ($LASTEXITCODE -or $warn.Count) { @{ status = 'FAIL'; detail = "exit $LASTEXITCODE, $($warn.Count) warning/error lines" } }
-    else { @{ status = 'PASS'; detail = "mod_rb.so $h, no warnings" } }
+    # Item 12: the DLL's version resource must name this version and revision.
+    $want = "$($script:Version) $(Get-RevLabel $script:Rev)"
+    $pv = (Get-Item "$Root\build\mod_rb.so").VersionInfo.ProductVersion
+    if ($code -or $warn.Count) { @{ status = 'FAIL'; detail = "exit $code, $($warn.Count) warning/error lines" } }
+    elseif ($pv -ne $want) { @{ status = 'FAIL'; detail = "mod_rb.so says '$pv', want '$want'" } }
+    else { @{ status = 'PASS'; detail = "mod_rb.so $h ($pv), no warnings" } }
 }
 
 $Steps['format'] = {
@@ -278,8 +303,11 @@ $Steps['rows-win'] = {
     $otherInfo = @(Get-RowLines $r.lines 'INFO' | Where-Object { -not (Test-RowIs $_ @($AbortRow)) })
     $alone = @(Get-RowLines $r.alone 'PASS' | Where-Object { Test-RowIs $_ @($AbortRow) }).Count
     $crit = ([regex]::Matches($r.log, ':(crit|alert|emerg)\]')).Count
-    $ok = $sum -and -not $fails -and -not $otherInfo -and $alone -eq 1 -and $crit -eq 0
-    $d = "$sum; the abort row alone $(if ($alone) { 'PASS' } else { 'not PASS' }); crit $crit"
+    # Item 12: this run's startup line names this version and revision.
+    $vline = "mod_rb $($script:Version) ($(Get-RevLabel $script:Rev))"
+    $started = $r.log.Contains($vline)
+    $ok = $sum -and -not $fails -and -not $otherInfo -and $alone -eq 1 -and $crit -eq 0 -and $started
+    $d = "$sum; the abort row alone $(if ($alone) { 'PASS' } else { 'not PASS' }); crit $crit; startup line $(if ($started) { 'matches' } else { "lacks '$vline'" })"
     if ($fails) { $d += "; FAIL: $(($fails | ForEach-Object { Get-RowLabel $_ }) -join ', ')" }
     if ($otherInfo) { $d += "; unexpected INFO: $(($otherInfo | ForEach-Object { Get-RowLabel $_ }) -join ', ')" }
     @{ status = $(if ($ok) { 'PASS' } else { 'FAIL' }); detail = $d }

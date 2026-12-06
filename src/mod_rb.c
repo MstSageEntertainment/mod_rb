@@ -1732,8 +1732,30 @@ static int modrb_handler(request_rec *r) {
     return status != 0 ? status : HTTP_INTERNAL_SERVER_ERROR;
 }
 
+#if defined(_MSC_FULL_VER)
+#define MODRB_COMPILER "MSVC " MODRB_STR(_MSC_FULL_VER)
+#elif defined(__clang__)
+#define MODRB_COMPILER "clang " __clang_version__
+#elif defined(__GNUC__)
+#define MODRB_COMPILER "gcc " __VERSION__
+#else
+#define MODRB_COMPILER "an unknown compiler"
+#endif
+
 static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
                              apr_pool_t *ptemp, server_rec *s) {
+    /* Item 12: which mod_rb this is. Not added to the Server header
+     * (ap_add_version_component): ServerTokens defaults to Full, so it
+     * would advertise the version to every client. */
+    if (strcmp(MODRB_REVISION, "unknown") == 0) {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb %s (revision unknown), built %s with %s",
+                     MODRB_VERSION, __DATE__, MODRB_COMPILER);
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                     "mod_rb %s (r%s), built %s with %s", MODRB_VERSION,
+                     MODRB_REVISION, __DATE__, MODRB_COMPILER);
+    }
     modrb_log_versions(s);
 
     /* The app abort counter (finding 33): a startup error if it can't be

@@ -1,0 +1,74 @@
+# Finding 18 on Windows (v1 gate item 7): the crash rows, one fresh 8095
+# fixture per kind (-D CRASH: heavy/crash/:kind), then a crash while the app
+# loads (-D CRASH_LOAD). Prints PASS/FAIL lines; exits 1 on any FAIL.
+#
+#   pwsh -File test\rails\check\win-crash.ps1 [-Kinds segv,abort,null,exit3] [-NoLoad]
+#
+# Expected: segv, abort, null -> AH00428 (status 7, Restarting), a new child
+# whose counter line says "(1 in the last 600 s)", /rbtest/ 200. exit3 ->
+# AH00427 (Aborting): exit!(2|3|15) stops the server, mpm_winnt's verdict (a
+# documented limit). CRASH_LOAD -> 6 crashes counted, the 7th child "not
+# loading ... aborted too often", 503, no restart after it.
+param([string[]]$Kinds = @('segv', 'abort', 'null', 'exit3'), [switch]$NoLoad)
+$ErrorActionPreference = 'Continue'
+. "$PSScriptRoot\fixture.ps1"
+$fails = 0
+function Write-Verdict([bool]$ok, [string]$text) {
+    if (-not $ok) { $script:fails++ }
+    "$(if ($ok) { 'PASS' } else { 'FAIL' }) $text"
+}
+
+"module $((Get-FileHash "$FxRoot\build\mod_rb.so").Hash.Substring(0, 16))"
+Stop-Fixture
+
+foreach ($k in $Kinds) {
+    $p = Start-Fixture -Defines CRASH
+    if (-not $p) { Write-Verdict $false "crash ${k}: the fixture didn't start"; Stop-Fixture; continue }
+    $off = Get-FixtureLogSize
+    $code = Get-FixtureStatus "/rbtest/heavy/crash/$k" 15
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $verdict = ''
+    while ($sw.Elapsed.TotalSeconds -lt 90) {
+        if ((Read-FixtureLog $off) -match 'AH0042[78][^\r\n]*') { $verdict = $Matches[0]; break }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($k -eq 'exit3') {
+        $p.WaitForExit(30000) | Out-Null
+        Write-Verdict ($verdict -match 'AH00427' -and $p.HasExited) "crash exit3: $(if ($verdict) { $verdict.Substring(0, 8) } else { 'no AH00427' }), server stopped $($p.HasExited) (documented limit: exit!(2|3|15) stops mpm_winnt)"
+        Stop-Fixture
+        continue
+    }
+    $t = 0
+    while ((Read-FixtureLog $off) -notmatch 'worker threads' -and $t -lt 240 -and -not $p.HasExited) { Start-Sleep -Milliseconds 500; $t++ }
+    $after = Get-FixtureStatus '/rbtest/' 60
+    $log = Read-FixtureLog $off
+    $counted = $log -match 'counted as an app abort \(1 in the last 600 s\)'
+    $bug = ([regex]::Matches($log, '\[BUG\]')).Count
+    $ok = ($verdict -match 'AH00428') -and $counted -and ($after -eq 200) -and -not $p.HasExited
+    Write-Verdict $ok "crash ${k}: response $code, $(if ($verdict) { $verdict.Substring(0, 8) } else { 'no AH00428' }), counted $counted, [BUG] lines $bug, /rbtest/ $after, parent alive $(-not $p.HasExited)"
+    Stop-Fixture
+}
+
+if (-not $NoLoad) {
+    $off = Get-FixtureLogSize
+    $p = Start-Process -FilePath $FxHttpd -ArgumentList @('-f', $FxConf, '-D', 'CRASH_LOAD') -WindowStyle Hidden -PassThru
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 300) {
+        if ((Read-FixtureLog $off) -match 'AH00427|AH00419|aborted too often' -or $p.HasExited) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    Start-Sleep 3
+    $code = Get-FixtureStatus '/rbtest/' 30
+    $n1 = ([regex]::Matches((Read-FixtureLog $off), 'AH00428')).Count
+    Start-Sleep 8
+    $log = Read-FixtureLog $off
+    $n2 = ([regex]::Matches($log, 'AH00428')).Count
+    $counted = ([regex]::Matches($log, 'counted as an app abort')).Count
+    $notload = $log -match 'not loading .*aborted too often'
+    $fatal = ([regex]::Matches($log, 'AH00427|AH00419')).Count
+    $ok = $notload -and ($counted -ge 6) -and ($code -eq 503) -and ($n1 -eq $n2) -and ($fatal -eq 0) -and -not $p.HasExited
+    Write-Verdict $ok "crash load: $n2 children crashed (AH00428), $counted counted, 'not loading' $notload, then no restart in 8 s ($n1 -> $n2), /rbtest/ $code, AH00427/AH00419 $fatal, parent alive $(-not $p.HasExited)"
+    Stop-Fixture
+}
+
+"===== win-crash: $(if ($fails) { "$fails failed" } else { 'all passed' })"
+exit [int]($fails -gt 0)

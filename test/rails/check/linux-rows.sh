@@ -156,6 +156,33 @@ if [ $CRASH -eq 1 ] && [ ${#ONLY[@]} -eq 0 ]; then
     stop >/dev/null
   done
 
+  # Finding 46: code in a child overwrites the abort counter segment (every
+  # field, every pid, where the table's size once was) with 0xFF and exits.
+  # The parent takes nothing from the segment but pids to compare: it looks
+  # the exiting child up in the whole (overwritten) table, finds no entry
+  # (debug line), and keeps running (no AH00060) with a new child that serves
+  # /rbtest/. Before the fix it read the table's size from the segment.
+  : >"$LOG"
+  start -D CRASH -D RBDEBUG
+  want=1; [ "$MPM" = prefork ] && want=4
+  for _ in $(seq 1 120); do [ "$(grep -ac 'mod_rb: [0-9]* worker threads' "$LOG")" -ge $want ] && break; sleep 0.25; done
+  before=$(children)
+  code=$(get /rbtest/heavy/crash/shm 15)
+  gone=
+  for _ in $(seq 1 60); do
+    gone=$(comm -23 <(printf '%s\n' "$before") <(children 2>/dev/null) | head -1)
+    [ -n "$gone" ] && break; sleep 0.25
+  done
+  sleep 3
+  after=$(get /rbtest/ 60)
+  alive=no; parent_alive && alive=yes
+  segv=$(grep -ac 'AH00060' "$LOG")
+  looked=no; grep -aq "child pid $gone (generation [0-9]*) exited: no entry, not judged" "$LOG" && looked=yes
+  v=PASS
+  [ -n "$gone" ] && [ $alive = yes ] && [ "$after" = 200 ] && [ "$segv" = 0 ] && [ $looked = yes ] || v=FAIL
+  verdict $v "shared segment overwritten by a child ($MPM, finding 46): response ${code:-none}, child ${gone:-none} gone, looked up and not found $looked, parent alive $alive, AH00060 lines $segv, /rbtest/ $after"
+  if [ $alive = yes ]; then stop >/dev/null; else pkill -9 -f "$CONF"; rm -f "$MRB_RUN/httpd.pid"; fi
+
   # A crash while the app loads (item 9): each one is counted, and past
   # MODRB_ABORT_MAX (5) in 600 s the app is failed: the next child doesn't
   # load it and answers 503, so the crashes stop. prefork's 4 children load

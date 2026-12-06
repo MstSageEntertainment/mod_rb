@@ -75,13 +75,15 @@ typedef struct {
     volatile apr_uint32_t clean; /* the child ran its pchild cleanup */
 } modrb_child_ent_t;
 
+/* Every child can write this segment, so the parent reads nothing from it
+ * that steers its own memory accesses: the table's size is the parent's own
+ * (modrb_nent, finding 46), and pids from it are only compared. */
 typedef struct {
     volatile apr_uint32_t gen;    /* set by the parent's post_config */
     volatile apr_uint32_t failed; /* the app aborted too often */
     volatile apr_uint32_t seq;    /* next slot in at[] */
     volatile apr_uint32_t at[MODRB_ABORT_MAX + 1]; /* seconds; 0 = unused */
-    apr_uint32_t nent;                             /* entries in ent[] */
-    modrb_child_ent_t ent[1];                      /* really nent of them */
+    modrb_child_ent_t ent[1]; /* really modrb_nent of them */
 } modrb_abort_shm_t;
 
 #define MODRB_ABORT_RETAINED "mod_rb_aborts"
@@ -94,6 +96,9 @@ typedef struct {
 /* Set in the parent's post_config; every child inherits the pointer and the
  * mapping across fork. */
 static modrb_abort_shm_t *modrb_aborts = NULL;
+/* The table's size, from the parent's retained data (private memory, never
+ * the segment): every loop over ent[] is bounded by it (finding 46). */
+static apr_uint32_t modrb_nent = 0;
 static apr_uint32_t modrb_my_gen; /* this child's generation */
 static int modrb_have_app = 0;    /* the parent counts crashes only then */
 
@@ -137,14 +142,14 @@ int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
     }
 
     modrb_aborts = apr_shm_baseaddr_get(ret->shm);
+    modrb_nent = ret->nent;
 
     /* A new config cycle in this parent: an admin's restart (or the start).
      * The count starts again, and the old generation's children leave the
      * table: their exits aren't judged. */
     memset((void *)modrb_aborts, 0,
            offsetof(modrb_abort_shm_t, ent) +
-               ret->nent * sizeof(modrb_child_ent_t));
-    modrb_aborts->nent = ret->nent;
+               modrb_nent * sizeof(modrb_child_ent_t));
     apr_atomic_set32(&modrb_aborts->gen, modrb_generation());
 
     {
@@ -166,7 +171,7 @@ static int modrb_abort_mine(void) {
 static modrb_child_ent_t *modrb_ent_find(apr_uint32_t pid) {
     apr_uint32_t i;
 
-    for (i = 0; modrb_aborts != NULL && i < modrb_aborts->nent; i++) {
+    for (i = 0; modrb_aborts != NULL && i < modrb_nent; i++) {
         if (apr_atomic_read32(&modrb_aborts->ent[i].pid) == pid) {
             return &modrb_aborts->ent[i];
         }
@@ -183,7 +188,7 @@ static modrb_child_ent_t *modrb_ent_claim(apr_uint32_t pid) {
     modrb_child_ent_t *e = modrb_ent_find(pid);
     apr_uint32_t i;
 
-    for (i = 0; e == NULL && i < modrb_aborts->nent; i++) {
+    for (i = 0; e == NULL && i < modrb_nent; i++) {
         if (apr_atomic_cas32(&modrb_aborts->ent[i].pid, pid, 0) == 0) {
             apr_atomic_set32(&modrb_aborts->ent[i].clean, 0);
             e = &modrb_aborts->ent[i];
@@ -196,7 +201,7 @@ static modrb_child_ent_t *modrb_ent_claim(apr_uint32_t pid) {
 static apr_uint32_t modrb_ents_in_use(void) {
     apr_uint32_t i, n = 0;
 
-    for (i = 0; i < modrb_aborts->nent; i++) {
+    for (i = 0; i < modrb_nent; i++) {
         n += apr_atomic_read32(&modrb_aborts->ent[i].pid) != 0;
     }
 
@@ -240,7 +245,7 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
                          "mod_rb: this child (pid %d) has no entry in the "
                          "child table (%u entries); its crash wouldn't be "
                          "counted",
-                         (int)getpid(), modrb_aborts->nent);
+                         (int)getpid(), modrb_nent);
         }
         apr_pool_cleanup_register(pchild, NULL, modrb_abort_clean,
                                   apr_pool_cleanup_null);
@@ -320,7 +325,7 @@ void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
             ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
                          "mod_rb: no free entry in the child table (%u) for "
                          "child pid %d; its crash isn't counted",
-                         modrb_aborts->nent, (int)pid);
+                         modrb_nent, (int)pid);
         }
         return;
     }

@@ -1287,6 +1287,15 @@ static VALUE modrb_run_app(VALUE arg) {
         rb_raise(rb_eRangeError, "Rack status %d is outside 100..599", status);
     }
 
+    /* Finding 37: a 1xx is never a final response. Sent as one (with the
+     * body) a client takes it as interim and reads the body as the next
+     * response. Early hints go through rack.early_hints, which mod_rb doesn't
+     * provide, so nothing legitimate ends here. */
+    if (status < 200) {
+        rb_raise(rb_eRangeError,
+                 "Rack status %d is not a final response (200..599)", status);
+    }
+
     headers = rb_ary_entry(triple, 1);
 
     if (!RB_TYPE_P(headers, T_HASH)) {

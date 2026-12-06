@@ -690,6 +690,23 @@ row "heavy: request header names with \"_\" stay out of the env", heavy: true do
   [r, { status: 200, puma: { info: true }, check: ->(_) { bad.empty? || bad.join("; ") } }]
 end
 
+# Finding 37: a 1xx is never a final response. Sent with its body, a client
+# takes it as interim and reads the body, a fake "HTTP/1.1 200 OK ...
+# X-Smuggled: yes" response, as the next one. mod_rb answers 500 (httpd's
+# page) and the body never goes out; 200 is the control (the same bytes as a
+# framed body). A raw socket: Net::HTTP skips 1xx responses. Puma: INFO.
+FAKE_RESPONSE = "HTTP/1.1 200 OK\r\nX-Smuggled: yes\r\nContent-Length: 4\r\n\r\nEVIL"
+[100, 103, 199, 200].each do |s|
+  row "heavy: app status #{s} with a body that looks like a response", heavy: true do
+    r = raw_exchange("GET #{BASE.path}/heavy/status/#{s} HTTP/1.1\r\nHost: #{BASE.host}\r\nConnection: close\r\n\r\n",
+                     wait: 20)
+    ok = if s == 200 then r[:body] == FAKE_RESPONSE || "body #{r[:body].to_s[0, 60].inspect}"
+         else !r[:body].to_s.include?("X-Smuggled") || "the app's body (X-Smuggled) was sent"
+         end
+    [r, { status: s == 200 ? 200 : 500, puma: { info: true }, check: ->(_) { ok } }]
+  end
+end
+
 # Finding 29: the app's stdout and stderr (heavy/output). With RubyStdout and
 # RubyStderr errorlog each line is one error log entry at rb:notice, prefixed
 # "mod_rb stdout: " / "mod_rb stderr: ", control characters escaped by httpd

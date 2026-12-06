@@ -323,9 +323,13 @@ $Steps['lint-win'] = {
     $fails = Get-RowLines $r.lines 'FAIL'
     $unknown = @($fails | Where-Object { -not (Test-RowIs $_ $LintKnown) })
     $fixed = @($LintKnown | Where-Object { $k = $_; -not ($fails | Where-Object { Test-RowIs $_ @($k) }) })
-    $lint = ([regex]::Matches($r.log, 'LintError')).Count
+    # Finding 37's rows return a 1xx with a body on purpose; Lint rejects those
+    # (content-type in a 1xx), which is the expected answer: 500 either way.
+    $lintLines = @($r.log -split "`n" | Where-Object { $_ -match 'LintError' })
+    $deliberate = @($lintLines | Where-Object { $_ -match 'content-type header found in 1\d\d response' }).Count
+    $lint = $lintLines.Count - $deliberate
     $ok = $sum -and -not $unknown -and $lint -eq 0
-    $d = "$sum; $($fails.Count - $unknown.Count) known failures (Lint's input has no rewind); LintError $lint"
+    $d = "$sum; $($fails.Count - $unknown.Count) known failures (Lint's input has no rewind); LintError $lint (+$deliberate deliberate: finding 37's 1xx rows)"
     if ($unknown) { $d += "; NEW FAIL: $(($unknown | ForEach-Object { Get-RowLabel $_ }) -join ', ')" }
     if ($fixed) { $d += "; known rows now passing: $($fixed -join ', ')" }
     @{ status = $(if ($ok) { 'PASS' } else { 'FAIL' }); detail = $d }

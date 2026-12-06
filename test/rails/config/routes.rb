@@ -51,6 +51,7 @@ Rails.application.routes.draw do
     get "errors_keep"                                         # finding 35: keeps rack.errors in a global
     get "errors_use"                                          # finding 35: writes to the kept rack.errors
     get "errors_thread"                                       # finding 35: a thread writes to rack.errors after the response
+    get "status/:s", to: StatusBody                           # finding 37: status :s, a body that looks like a response
     post "upload", to: "uploads#upload"
     post "raw", to: "uploads#raw"
     post "raw_fail", to: "uploads#raw_fail"                  # reads, then raises/kills/sleeps

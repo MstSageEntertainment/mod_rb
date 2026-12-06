@@ -707,6 +707,85 @@ FAKE_RESPONSE = "HTTP/1.1 200 OK\r\nX-Smuggled: yes\r\nContent-Length: 4\r\n\r\n
   end
 end
 
+# Finding 36: hop-by-hop headers belong to the connection, which httpd frames
+# and manages, so mod_rb drops the app's own (heavy/hop?h=, HopBody) with a log
+# line. Requests go one after another over one raw socket (the last one closes
+# it), each response read by its Content-Length; without one (an app's
+# Transfer-Encoding passed through) the rest of the stream is read until the
+# server stops sending. With --error-log the Transfer-Encoding row also wants
+# its one warning. Puma: INFO.
+def hop_read(s)
+  head = s.gets("\r\n\r\n") or raise EOFError
+  lines = head.split("\r\n")
+  status = lines.shift[%r{\AHTTP/1\.\d (\d{3})}, 1].to_i
+  headers = Hash.new { |h, k| h[k] = [] }
+  lines.each { |l| k, v = l.split(":", 2); headers[k.downcase] << v.to_s.strip }
+  body = +""
+  if (cl = headers["content-length"].first)
+    body = s.read(cl.to_i).to_s
+  else
+    begin
+      loop { body << s.readpartial(65_536) }
+    rescue EOFError, IO::TimeoutError
+    end
+  end
+  { status: status, headers: headers, body: body }
+end
+
+def hop_exchange(hs)
+  t0 = now
+  s = TCPSocket.new(BASE.host, BASE.port)
+  s.timeout = 5
+  out = hs.each_with_index.map do |h, i|
+    s.write("GET #{BASE.path}/heavy/hop?h=#{h} HTTP/1.1\r\nHost: #{BASE.host}\r\n" \
+            "#{i == hs.size - 1 ? "Connection: close\r\n" : ""}\r\n")
+    hop_read(s)
+  rescue EOFError, Errno::ECONNRESET, Errno::ECONNABORTED, Errno::EPIPE, IO::TimeoutError
+    nil
+  end
+  s.close
+  first = out.first || { status: 0, headers: {}, body: "" }
+  { status: first[:status], aborted: false, events: [], bytes: first[:body].bytesize, total: now - t0,
+    headers: first[:headers], body: first[:body], responses: out }
+end
+
+HOP_DROP_LOG = /mod_rb: the app's transfer-encoding header was dropped/i
+row "heavy: app Transfer-Encoding dropped, httpd frames the body", heavy: true do
+  off = output_rows? ? log_size : 0
+  r = hop_exchange(%w[te])
+  h = r[:headers]
+  ok = if h.key?("transfer-encoding") then "Transfer-Encoding #{h['transfer-encoding'].inspect} sent"
+       elsif r[:body] != "0123456789" then "body #{r[:body][0, 40].inspect}"
+       elsif h["content-length"] != ["10"] then "Content-Length #{h['content-length'].inspect}"
+       elsif output_rows? && (n = log_since(off).grep(HOP_DROP_LOG).size) != 1 then "#{n} drop warnings (want 1)"
+       else true
+       end
+  [r, { status: 200, puma: { info: true }, check: ->(_) { ok } }]
+end
+
+row "heavy: app Connection: close dropped, the connection stays open", heavy: true do
+  r = hop_exchange(%w[conn conn])
+  second = r[:responses][1]
+  ok = if r[:headers].fetch("connection", []).any? { |v| v.casecmp?("close") } then "Connection: close sent"
+       elsif second.nil? then "no answer to the second request on the connection"
+       elsif second[:status] != 200 then "second request #{second[:status]}"
+       else true
+       end
+  [r, { status: 200, puma: { info: true }, check: ->(_) { ok } }]
+end
+
+{ "ka" => "999", "upgrade" => "modrb-hop-test", "pconn" => "modrb-hop-test", "tecodings" => "modrb-hop-test" }
+  .each do |h, mark|
+  name = { "ka" => "Keep-Alive", "upgrade" => "Upgrade", "pconn" => "Proxy-Connection", "tecodings" => "TE" }[h]
+  row "heavy: app #{name} header dropped", heavy: true do
+    r = hop_exchange([h])
+    sent = r[:headers].select { |_, vs| vs.any? { |v| v.include?(mark) } }.keys
+    ok = sent.empty? || "sent: #{sent.join(', ')}"
+    ok = "body #{r[:body][0, 40].inspect}" if ok == true && r[:body] != "0123456789"
+    [r, { status: 200, puma: { info: true }, check: ->(_) { ok } }]
+  end
+end
+
 # Finding 29: the app's stdout and stderr (heavy/output). With RubyStdout and
 # RubyStderr errorlog each line is one error log entry at rb:notice, prefixed
 # "mod_rb stdout: " / "mod_rb stderr: ", control characters escaped by httpd

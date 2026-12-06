@@ -31,7 +31,11 @@ Version `1.0.0-dev`: development before the first release. Tested on:
 - **Requests:** mod_rb reads the whole request body first (spooling large
   ones to a file), then calls the app.
 - **Responses:** small responses get a `Content-Length`, and larger or
-  streamed ones are sent while the app produces them.
+  streamed ones are sent while the app produces them. httpd frames every
+  response and manages the connection, so the app's own `Content-Length`
+  and hop-by-hop headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`,
+  `TE`, `Upgrade`, `Proxy-Connection`) are dropped. A dropped
+  `Transfer-Encoding` is logged as a warning, the others at debug.
 - **Timeouts:** `RubyTimeout` bounds the time to the start of the response,
   and `RubyIdleTimeout` the gaps while it streams.
 - **The GVL:** Ruby's VM lock runs one thread's Ruby code at a time, so

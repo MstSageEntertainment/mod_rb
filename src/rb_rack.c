@@ -98,6 +98,29 @@ static void modrb_add_header_value(request_rec *r, const char *name,
 }
 
 /*
+ * Finding 36: the hop-by-hop headers of RFC 9110 7.6.1 (and the obsolete
+ * Proxy-Connection). They describe the connection, which httpd frames and
+ * manages: an app's Transfer-Encoding made httpd send the raw body under it
+ * (a streamed body could fake a second response), and its Connection: close
+ * ended keep-alive. Dropped as nginx and mod_proxy drop a backend's.
+ */
+static const char *const modrb_hop_headers[] = {
+    "connection", "proxy-connection", "keep-alive", "transfer-encoding",
+    "te",         "upgrade",          NULL};
+
+static int modrb_is_hop_header(const char *name) {
+    int i;
+
+    for (i = 0; modrb_hop_headers[i] != NULL; i++) {
+        if (strcasecmp(name, modrb_hop_headers[i]) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
  * rb_hash_foreach callback over the Rack response headers. Rack 3 allows an
  * Array of values (Rails sends multiple set-cookie that way); each element
  * is added separately, so apr_table_add keeps every one.
@@ -111,6 +134,18 @@ static int modrb_set_header(VALUE key, VALUE val, VALUE arg) {
     RB_GC_GUARD(skey);
 
     if (strcasecmp(name, "content-length") == 0) {
+        return ST_CONTINUE;
+    }
+
+    if (modrb_is_hop_header(name)) {
+        int level = strcasecmp(name, "transfer-encoding") == 0 ? APLOG_WARNING
+                                                               : APLOG_DEBUG;
+
+        /* The name is one of the list's, so it needs no escaping. */
+        ap_log_rerror(APLOG_MARK, level, 0, r,
+                      "mod_rb: the app's %s header was dropped (httpd frames "
+                      "the response and manages the connection)",
+                      name);
         return ST_CONTINUE;
     }
 

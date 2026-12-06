@@ -63,23 +63,36 @@ APLOG_USE_MODULE(rb);
 #ifndef _WIN32
 /* ------------------------------------------------------------------ Unix */
 
+/* Item 9: one entry per live child of this generation, for crash counting.
+ * The child_status hook gets no exit status (ap_mpm.h:234-235), so a child
+ * marks itself clean in a pchild cleanup, which every normal child exit runs
+ * (clean_child_exit, event.c:775, prefork.c:231) and a crash doesn't. */
+typedef struct {
+    volatile apr_uint32_t pid;   /* 0 = free */
+    volatile apr_uint32_t clean; /* the child ran its pchild cleanup */
+} modrb_child_ent_t;
+
 typedef struct {
     volatile apr_uint32_t gen;    /* set by the parent's post_config */
     volatile apr_uint32_t failed; /* the app aborted too often */
     volatile apr_uint32_t seq;    /* next slot in at[] */
     volatile apr_uint32_t at[MODRB_ABORT_MAX + 1]; /* seconds; 0 = unused */
+    apr_uint32_t nent;                             /* entries in ent[] */
+    modrb_child_ent_t ent[1];                      /* really nent of them */
 } modrb_abort_shm_t;
 
 #define MODRB_ABORT_RETAINED "mod_rb_aborts"
 
 typedef struct {
-    apr_shm_t *shm; /* created once, in ap_pglobal */
+    apr_shm_t *shm;    /* created once, in ap_pglobal */
+    apr_uint32_t nent; /* its table size, fixed at creation */
 } modrb_abort_retained_t;
 
 /* Set in the parent's post_config; every child inherits the pointer and the
  * mapping across fork. */
 static modrb_abort_shm_t *modrb_aborts = NULL;
 static apr_uint32_t modrb_my_gen; /* this child's generation */
+static int modrb_have_app = 0;    /* the parent counts crashes only then */
 
 static apr_uint32_t modrb_generation(void) {
     int gen = 0;
@@ -98,10 +111,18 @@ int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
     }
 
     /* Once per parent: post_config's config-check pass and every restart
-     * find the same segment. */
+     * find the same segment. Two entries per possible child (ServerLimit;
+     * httpd needs a full restart to raise it, so the size can stay). */
     if (ret->shm == NULL) {
-        apr_status_t rv = apr_shm_create(&ret->shm, sizeof(modrb_abort_shm_t),
-                                         NULL, ap_pglobal);
+        int limit = 0;
+        apr_status_t rv;
+
+        ap_mpm_query(AP_MPMQ_HARD_LIMIT_DAEMONS, &limit);
+        ret->nent = 2 * (apr_uint32_t)(limit > 0 ? limit : 1);
+        rv = apr_shm_create(&ret->shm,
+                            offsetof(modrb_abort_shm_t, ent) +
+                                ret->nent * sizeof(modrb_child_ent_t),
+                            NULL, ap_pglobal);
 
         if (rv != APR_SUCCESS) {
             ret->shm = NULL;
@@ -115,9 +136,20 @@ int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
     modrb_aborts = apr_shm_baseaddr_get(ret->shm);
 
     /* A new config cycle in this parent: an admin's restart (or the start).
-     * The count starts again. */
-    memset((void *)modrb_aborts, 0, sizeof(*modrb_aborts));
+     * The count starts again, and the old generation's children leave the
+     * table: their exits aren't judged. */
+    memset((void *)modrb_aborts, 0,
+           offsetof(modrb_abort_shm_t, ent) +
+               ret->nent * sizeof(modrb_child_ent_t));
+    modrb_aborts->nent = ret->nent;
     apr_atomic_set32(&modrb_aborts->gen, modrb_generation());
+
+    {
+        modrb_srv_cfg_t *cfg =
+            ap_get_module_config(s->module_config, &rb_module);
+
+        modrb_have_app = cfg->app_path != NULL;
+    }
 
     return OK;
 }
@@ -127,8 +159,89 @@ static int modrb_abort_mine(void) {
            apr_atomic_read32(&modrb_aborts->gen) == modrb_my_gen;
 }
 
+/* The entry of a pid, or NULL. */
+static modrb_child_ent_t *modrb_ent_find(apr_uint32_t pid) {
+    apr_uint32_t i;
+
+    for (i = 0; modrb_aborts != NULL && i < modrb_aborts->nent; i++) {
+        if (apr_atomic_read32(&modrb_aborts->ent[i].pid) == pid) {
+            return &modrb_aborts->ent[i];
+        }
+    }
+
+    return NULL;
+}
+
+/* Parent only (child_status STARTED, right after fork: event.c:750,
+ * prefork.c:214, worker.c:409): the entry of a pid, in a free one. Only the
+ * parent claims, so a pid never gets two entries; the CAS keeps a claim
+ * from taking an entry a concurrent free hasn't finished with. */
+static modrb_child_ent_t *modrb_ent_claim(apr_uint32_t pid) {
+    modrb_child_ent_t *e = modrb_ent_find(pid);
+    apr_uint32_t i;
+
+    for (i = 0; e == NULL && i < modrb_aborts->nent; i++) {
+        if (apr_atomic_cas32(&modrb_aborts->ent[i].pid, pid, 0) == 0) {
+            apr_atomic_set32(&modrb_aborts->ent[i].clean, 0);
+            e = &modrb_aborts->ent[i];
+        }
+    }
+
+    return e;
+}
+
+static apr_uint32_t modrb_ents_in_use(void) {
+    apr_uint32_t i, n = 0;
+
+    for (i = 0; i < modrb_aborts->nent; i++) {
+        n += apr_atomic_read32(&modrb_aborts->ent[i].pid) != 0;
+    }
+
+    return n;
+}
+
+/* Mark this child clean. Only finds, never claims: an old generation's
+ * child exiting after an admin restart zeroed the table must not leave an
+ * entry behind. */
+static void modrb_mark_clean(void) {
+    modrb_child_ent_t *e = modrb_ent_find((apr_uint32_t)getpid());
+
+    if (e != NULL) {
+        apr_atomic_set32(&e->clean, 1);
+    }
+}
+
+static apr_status_t modrb_abort_clean(void *data) {
+    (void)data;
+    modrb_mark_clean();
+
+    return APR_SUCCESS;
+}
+
 int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
     modrb_my_gen = modrb_generation();
+
+    /* The parent claims this child's entry right after fork; wait for it
+     * (normally there already), so a quick clean exit isn't missed. The
+     * cleanup is registered before the VM starts, so the clean mark comes
+     * after the VM's stop. Only for the current generation with an app. */
+    if (modrb_abort_mine() && modrb_have_app) {
+        apr_time_t until = apr_time_now() + apr_time_from_sec(1);
+
+        while (modrb_ent_find((apr_uint32_t)getpid()) == NULL &&
+               apr_time_now() < until) {
+            apr_sleep(apr_time_from_msec(1));
+        }
+        if (modrb_ent_find((apr_uint32_t)getpid()) == NULL) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
+                         "mod_rb: this child (pid %d) has no entry in the "
+                         "child table (%u entries); its crash wouldn't be "
+                         "counted",
+                         (int)getpid(), modrb_aborts->nent);
+        }
+        apr_pool_cleanup_register(pchild, NULL, modrb_abort_clean,
+                                  apr_pool_cleanup_null);
+    }
 
     return modrb_abort_failed();
 }
@@ -137,18 +250,13 @@ int modrb_abort_failed(void) {
     return modrb_abort_mine() && apr_atomic_read32(&modrb_aborts->failed) != 0;
 }
 
-int modrb_abort_record(server_rec *s, int *n) {
+/* Add one abort at now; returns how many are in the window and sets failed
+ * past MODRB_ABORT_MAX. Used by a child for its own abort and by the parent
+ * for a child that ended without a clean exit. */
+static int modrb_abort_add(void) {
     apr_uint32_t now = (apr_uint32_t)apr_time_sec(apr_time_now());
     apr_uint32_t i;
     int count = 0;
-
-    *n = 0;
-
-    /* An old generation's child, still draining after an admin restart,
-     * doesn't count into the new generation. */
-    if (!modrb_abort_mine()) {
-        return 0;
-    }
 
     i = apr_atomic_inc32(&modrb_aborts->seq) % (MODRB_ABORT_MAX + 1);
     apr_atomic_set32(&modrb_aborts->at[i], now);
@@ -161,13 +269,94 @@ int modrb_abort_record(server_rec *s, int *n) {
         }
     }
 
-    *n = count;
-
     if (count > MODRB_ABORT_MAX) {
         apr_atomic_set32(&modrb_aborts->failed, 1);
     }
 
+    return count;
+}
+
+int modrb_abort_record(server_rec *s, int *n) {
+    *n = 0;
+
+    /* An old generation's child, still draining after an admin restart,
+     * doesn't count into the new generation. */
+    if (!modrb_abort_mine()) {
+        return 0;
+    }
+
+    *n = modrb_abort_add();
+
     return apr_atomic_read32(&modrb_aborts->failed) != 0;
+}
+
+/*
+ * Item 9: the parent's view of each child (child_status hook, Unix MPMs;
+ * mpm_winnt doesn't run it). A child of this generation that exits without
+ * its clean mark crashed (a signal, abort(), exit!): counted like an app
+ * abort, as Windows does since r58, and past MODRB_ABORT_MAX new children
+ * don't load the app. Older generations aren't judged (their entries went
+ * at the restart).
+ */
+void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
+                              int slot, mpm_child_status state) {
+    modrb_child_ent_t *e;
+    apr_uint32_t cur;
+
+    (void)slot;
+
+    if (modrb_aborts == NULL || !modrb_have_app || pid <= 0) {
+        return;
+    }
+
+    cur = apr_atomic_read32(&modrb_aborts->gen);
+
+    if (state == MPM_CHILD_STARTED) {
+        if ((apr_uint32_t)gen == cur &&
+            modrb_ent_claim((apr_uint32_t)pid) == NULL) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
+                         "mod_rb: no free entry in the child table (%u) for "
+                         "child pid %d; its crash isn't counted",
+                         modrb_aborts->nent, (int)pid);
+        }
+        return;
+    }
+
+    if (state != MPM_CHILD_EXITED) {
+        return;
+    }
+
+    e = modrb_ent_find((apr_uint32_t)pid);
+
+    if (e == NULL) {
+        ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, s,
+                     "mod_rb: child pid %d (generation %d) exited: no entry, "
+                     "not judged; child table %u in use",
+                     (int)pid, (int)gen, modrb_ents_in_use());
+        return;
+    }
+
+    if ((apr_uint32_t)gen == cur && !apr_atomic_read32(&e->clean)) {
+        int n = modrb_abort_add();
+
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
+                     "mod_rb: child pid %d ended without a clean exit; "
+                     "counted as an app abort (%d in the last %d s)%s",
+                     (int)pid, n, MODRB_ABORT_WINDOW_SEC,
+                     n > MODRB_ABORT_MAX
+                         ? "; the app is failed: new children answer 503 "
+                           "until httpd is restarted"
+                         : "");
+    }
+
+    /* Free it: clean first, the pid last (claim tests the pid). */
+    apr_atomic_set32(&e->clean, 0);
+    apr_atomic_set32(&e->pid, 0);
+
+    ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, s,
+                 "mod_rb: child pid %d (generation %d) exited; child table "
+                 "%u in use",
+                 (int)pid, (int)gen, modrb_ents_in_use());
 }
 
 /* Busy worker slots of this process (not idle, dead or starting). */
@@ -237,8 +426,10 @@ static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild) {
 
     ap_run_child_stopping(pchild, 1);
     /* exit(0) skips pchild's cleanups: log what the app wrote last (Ruby's
-     * report of the exception that ended it, finding 29). */
+     * report of the exception that ended it, finding 29), and mark this
+     * child clean (item 9): its abort is already counted. */
     modrb_output_drain();
+    modrb_mark_clean();
     exit(0);
 }
 

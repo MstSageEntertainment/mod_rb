@@ -334,6 +334,10 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s);
 int modrb_abort_failed(void);
 int modrb_abort_record(server_rec *s, int *n);
 void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild);
+#ifndef _WIN32
+void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
+                              int slot, mpm_child_status state);
+#endif
 /* Finding 18, mpm_winnt (no-ops elsewhere): a crash ends the child with
  * APEXIT_CHILDSICK, not the CRT's 3, so httpd starts a new one. _process
  * (SIGABRT) once in child_init; _thread (SEGV, ILL, FPE) on the VM thread

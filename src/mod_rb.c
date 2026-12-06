@@ -1754,6 +1754,10 @@ static void modrb_register_hooks(apr_pool_t *p) {
     ap_hook_child_init(modrb_child_init, modrb_child_init_pre, NULL,
                        APR_HOOK_MIDDLE);
     ap_hook_handler(modrb_handler, NULL, NULL, APR_HOOK_MIDDLE);
+#ifndef _WIN32
+    /* Item 9: the parent judges each child's exit (crash counting). */
+    ap_hook_child_status(modrb_abort_child_status, NULL, NULL, APR_HOOK_MIDDLE);
+#endif
 }
 
 AP_DECLARE_MODULE(rb) = {

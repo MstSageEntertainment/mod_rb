@@ -31,6 +31,31 @@ class HeavyController < ApplicationController
     render json: keys.to_h { |k| [k, request.env[k].to_s] }
   end
 
+  # Finding 35: rack.errors kept past its request. errors_keep saves the
+  # request's rack.errors in a global; errors_use (a later request) writes to
+  # it; errors_thread writes to its own from a thread 0.5 s after answering.
+  # mod_rb logs those lines at server level, naming the request they belong
+  # to ("after its request ended"); before the finding 35 fix they went
+  # through freed memory.
+  def errors_keep
+    $rbtest_kept_errors = request.env["rack.errors"]
+    render plain: "kept\n"
+  end
+
+  def errors_use
+    tag = params[:tag].to_s[/\A[\w-]{1,40}\z/] or return head(:bad_request)
+    kept = $rbtest_kept_errors or return head(:conflict)
+    kept.puts "f35 #{tag} late"
+    render plain: "used\n"
+  end
+
+  def errors_thread
+    tag = params[:tag].to_s[/\A[\w-]{1,40}\z/] or return head(:bad_request)
+    errors = request.env["rack.errors"]
+    Thread.new { sleep 0.5; errors.puts "f35 #{tag} thread" }
+    render plain: "started\n"
+  end
+
   # Finding 29: tagged lines on the process's stdout and stderr, so a row
   # can find each one in the server's log: puts, $stderr, a Logger on
   # STDOUT (Rails' production logger), control characters, a line written

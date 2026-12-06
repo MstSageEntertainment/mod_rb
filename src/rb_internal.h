@@ -64,6 +64,8 @@ typedef struct {
     VALUE app;
     VALUE env;
     VALUE input;     /* rack.input (ModRb::Input), closed when the call ends */
+    VALUE errors;    /* rack.errors (ModRb::Errors), cut off from the request
+                        when the call ends (finding 35) */
     VALUE body;      /* Qundef until the app has returned a body */
     VALUE close_err; /* close's error while another was in flight, or Qnil */
     VALUE stream;    /* step 5b: the ModRb::Stream of a call body, or Qnil */

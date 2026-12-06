@@ -759,6 +759,32 @@ row "heavy: a 1 MB burst on stdout arrives whole and in order", heavy: true do
   ok = nums == (0...40_000).to_a
   [r, { status: 200, check: ->(_) { ok || "#{nums.size} burst lines, #{nums.uniq.size} distinct, in order: #{nums == nums.sort}" } }]
 end
+# Finding 35: rack.errors kept past its request (a global; a thread). The
+# late line must be logged once at server level, naming the request the
+# object came from; before the finding 35 fix it went through the freed
+# request record
+# (and could name another request). Puma ($stderr), or no --error-log: INFO.
+[["kept in a global, written by a later request", "errors_keep", "late"],
+ ["written from a thread after the response", "errors_thread", "thread"]].each do |name, action, word|
+  row "heavy: rack.errors #{name}", heavy: true do
+    next [OUT_NONE, { info: true }] unless output_rows?
+    tag = output_tag
+    off = log_size
+    if action == "errors_keep"
+      exchange("get", "/heavy/errors_keep")
+      r = exchange("get", "/heavy/errors_use?tag=#{tag}")
+    else
+      r = exchange("get", "/heavy/errors_thread?tag=#{tag}")
+    end
+    lines = wait_log(off, "f35 #{tag} #{word}", 10)
+    want = "mod_rb: rack.errors (GET #{BASE.path}/heavy/#{action}, after its request ended): f35 #{tag} #{word}"
+    bad = []
+    once(lines, bad, "late line") { _1.end_with?(want) }
+    bad << "a line names another request" if lines.any? { _1.include?("f35 #{tag}") && !_1.end_with?(want) }
+    [r, { status: 200, check: ->(_) { bad.empty? || bad.join("; ") } }]
+  end
+end
+
 # The app ends the VM right after its response (an abort_on_exception
 # thread): the lines it wrote last and Ruby's report of the exception must
 # reach the log before the child goes (worker/event exit(0) skips pchild's

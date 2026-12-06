@@ -254,40 +254,107 @@ static void modrb_env_path(VALUE env, request_rec *r) {
 
 static VALUE modrb_errors_class;
 
+/*
+ * rack.errors (finding 35). req is the request record only while the call
+ * runs: modrb_call_end sets it to NULL before the worker releases the
+ * record, so an app that keeps the object (a Logger in a global, a thread)
+ * never reaches freed memory. Afterwards its lines go to the server's log,
+ * the request named from what (a malloc'd copy of req->what), as Puma's
+ * rack.errors ($stderr) keeps working.
+ */
+typedef struct {
+    modrb_req_t *req;
+    server_rec *s;
+    char *what;
+} modrb_errors_t;
+
+static void modrb_errors_free(void *p) {
+    modrb_errors_t *e = p;
+
+    free(e->what);
+    ruby_xfree(e);
+}
+
+static size_t modrb_errors_size(const void *p) {
+    const modrb_errors_t *e = p;
+
+    return sizeof(*e) + (e->what != NULL ? strlen(e->what) + 1 : 0);
+}
+
 static const rb_data_type_t modrb_errors_type = {
     "mod_rb/errors",
-    {NULL, NULL, NULL},
+    {NULL, modrb_errors_free, modrb_errors_size},
     NULL,
     NULL,
     RUBY_TYPED_FREE_IMMEDIATELY,
 };
 
-static modrb_req_t *modrb_errors_req(VALUE self) {
-    modrb_req_t *req;
+static modrb_errors_t *modrb_errors_get(VALUE self) {
+    modrb_errors_t *e;
 
-    TypedData_Get_Struct(self, modrb_req_t, &modrb_errors_type, req);
+    TypedData_Get_Struct(self, modrb_errors_t, &modrb_errors_type, e);
 
-    return req;
+    return e;
+}
+
+/* The request's rack.errors; on the worker, before anything can raise. */
+static VALUE modrb_errors_new(modrb_req_t *req) {
+    modrb_errors_t *e;
+    VALUE self = TypedData_Make_Struct(modrb_errors_class, modrb_errors_t,
+                                       &modrb_errors_type, e);
+
+    e->req = req;
+    e->s = req->s;
+
+    return self;
+}
+
+/* The call has ended: cut rack.errors off from the record. C only (an
+ * ensure function); without memory the late lines just name no request. */
+static void modrb_errors_detach(VALUE self) {
+    modrb_errors_t *e = RTYPEDDATA_DATA(self);
+
+    if (e->req != NULL && e->req->what != NULL) {
+        size_t n = strlen(e->req->what) + 1;
+
+        e->what = malloc(n);
+        if (e->what != NULL) {
+            memcpy(e->what, e->req->what, n);
+        }
+    }
+
+    e->req = NULL;
 }
 
 /*
  * One rack.errors line, trailing newlines dropped, bounded by RSTRING_LEN
- * (%.*s, which also stops at an embedded NUL, as the old copy's strlen did).
- * No copy into r->pool: once the response has started the handler owns r
- * and its pool (step 5a), so the line then goes to the server's log with
- * the request named from the record.
+ * (%.*s, which also stops at an embedded NUL, as the old copy's strlen did;
+ * clamped to INT_MAX for %.*s). No copy into r->pool: once the response has
+ * started the handler owns r and its pool (step 5a), so the line then goes
+ * to the server's log with the request named from the record, and after the
+ * call (finding 35) from the object's own copy.
  */
-static void modrb_errors_log(modrb_req_t *req, VALUE str) {
+static void modrb_errors_log(modrb_errors_t *e, VALUE str) {
     VALUE s = rb_obj_as_string(str);
     const char *msg = RSTRING_PTR(s);
     long n = RSTRING_LEN(s);
+    modrb_req_t *req = e->req;
 
     while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) {
         n--;
     }
 
+    if (n > INT_MAX) {
+        n = INT_MAX;
+    }
+
     if (n > 0) {
-        if (req->committed) {
+        if (req == NULL) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, e->s,
+                         "mod_rb: rack.errors (%s, after its request ended): "
+                         "%.*s",
+                         e->what != NULL ? e->what : "a request", (int)n, msg);
+        } else if (req->committed) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, req->s,
                          "mod_rb: rack.errors (%s, response started): %.*s",
                          req->what, (int)n, msg);
@@ -303,17 +370,17 @@ static void modrb_errors_log(modrb_req_t *req, VALUE str) {
 static VALUE modrb_errors_write(VALUE self, VALUE str) {
     VALUE s = rb_obj_as_string(str);
 
-    modrb_errors_log(modrb_errors_req(self), s);
+    modrb_errors_log(modrb_errors_get(self), s);
 
     return LONG2NUM(RSTRING_LEN(s));
 }
 
 static VALUE modrb_errors_puts(int argc, VALUE *argv, VALUE self) {
-    modrb_req_t *req = modrb_errors_req(self);
+    modrb_errors_t *e = modrb_errors_get(self);
     int i;
 
     for (i = 0; i < argc; i++) {
-        modrb_errors_log(req, argv[i]);
+        modrb_errors_log(e, argv[i]);
     }
 
     return Qnil;
@@ -1363,9 +1430,7 @@ static VALUE modrb_call_app_body(VALUE arg) {
 
     modrb_env_headers(env, r);
 
-    rb_hash_aset(env, rb_str_new_cstr("rack.errors"),
-                 TypedData_Wrap_Struct(modrb_errors_class, &modrb_errors_type,
-                                       ctx->req));
+    rb_hash_aset(env, rb_str_new_cstr("rack.errors"), ctx->errors);
     rb_hash_aset(env, rb_str_new_cstr("rack.input"), ctx->input);
 
     {
@@ -1415,13 +1480,16 @@ static VALUE modrb_call_app_body(VALUE arg) {
     return Qtrue;
 }
 
-/* rb_ensure's ensure function: rack.input is closed when the call ends, on
- * every path (a kill unwinding included), after the body's close; the
- * spool file goes with the last reference (finding 30). C only. */
-static VALUE modrb_close_input(VALUE arg) {
+/* rb_ensure's ensure function, when the call ends, on every path (a kill
+ * unwinding included), after the body's close: rack.input is closed (the
+ * spool file goes with the last reference, finding 30) and rack.errors is
+ * cut off from the record before the worker releases it (finding 35). C
+ * only. */
+static VALUE modrb_call_end(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
 
     modrb_input_close(ctx->input);
+    modrb_errors_detach(ctx->errors);
 
     return Qnil;
 }
@@ -1436,8 +1504,11 @@ static VALUE modrb_close_input(VALUE arg) {
 VALUE modrb_call_app(VALUE arg) {
     modrb_call_ctx_t *ctx = (modrb_call_ctx_t *)arg;
 
-    /* Like env, held by ctx on this worker's machine stack (see below). */
+    /* Like env, held by ctx on this worker's machine stack (see below). If
+     * the second allocation raises, the first object needs nothing: an
+     * unclosed Input releases its reference when the GC frees it. */
     ctx->input = modrb_input_new(ctx->req->input);
+    ctx->errors = modrb_errors_new(ctx->req);
 
-    return rb_ensure(modrb_call_app_body, arg, modrb_close_input, arg);
+    return rb_ensure(modrb_call_app_body, arg, modrb_call_end, arg);
 }

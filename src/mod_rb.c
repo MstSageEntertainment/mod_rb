@@ -328,6 +328,14 @@ static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
  * mod_dotenv makes), else httpd's own environment. The value never passes
  * through the config line, so spaces, quotes and backslashes survive and no
  * config dump shows it.
+ *
+ * Finding 45: httpd expands ${...} on the line before mod_rb sees it, so a
+ * source mistyped as ${SOURCE} arrives here as the value itself. So these
+ * errors don't echo the arguments (httpd's AH00526 gives file and line),
+ * and ap_resolve_env runs only for a source that exists: for any other
+ * httpd would log AH00111 "Config variable ${<source>} is not defined".
+ * Define (and mod_dotenv, through core's Define) always records the name
+ * in ap_server_config_defines; ap_resolve_env falls back to getenv.
  */
 static const char *modrb_pass_env(cmd_parms *cmd, void *dummy, const char *name,
                                   const char *source) {
@@ -344,20 +352,24 @@ static const char *modrb_pass_env(cmd_parms *cmd, void *dummy, const char *name,
     }
 
     if (*source == '\0' || strpbrk(source, ":{}$") != NULL) {
-        return apr_psprintf(cmd->pool,
-                            "RubyPassEnv %s: the source name must be "
-                            "non-empty and contain no ':', '{', '}' or '$'",
-                            name);
+        return "RubyPassEnv: the source must be a name, non-empty and with "
+               "no ':', '{', '}' or '$' (RubyPassEnv NAME SOURCE, not "
+               "${SOURCE})";
+    }
+
+    if (!ap_exists_config_define(source) && getenv(source) == NULL) {
+        return "RubyPassEnv: the source is not defined (no Define and no "
+               "variable in httpd's environment); give it as a name, not "
+               "${SOURCE}";
     }
 
     ref = apr_pstrcat(cmd->temp_pool, "${", source, "}", NULL);
     value = ap_resolve_env(cmd->temp_pool, ref);
 
     if (value == NULL || strcmp(value, ref) == 0) {
-        return apr_psprintf(cmd->pool,
-                            "RubyPassEnv %s: %s is not defined (no Define "
-                            "and no variable in httpd's environment)",
-                            name, source);
+        /* A Define without a value: httpd leaves ${source} in place */
+        return "RubyPassEnv: the source has no value (a Define without "
+               "one?)";
     }
 
     return modrb_env_add(cmd, name, value);

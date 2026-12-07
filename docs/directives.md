@@ -77,7 +77,10 @@ line, so it arrives intact and no config dump shows it. **This is the way to
 pass secrets.**
 
 A `RubyPassEnv` line must come after the `Define` or `DotEnv` line that
-supplies its source.
+supplies its source. Write the source as a name (`RubyPassEnv NAME SOURCE`),
+not as `${SOURCE}`: httpd would put the value itself on the line. mod_rb
+then refuses the line without printing it, but the error can only give the
+file and line.
 
 ### Checks for RubyEnv and RubyPassEnv
 
@@ -90,8 +93,9 @@ These are config errors:
   line;
 - a `RubyEnv` value that still contains `${...}` after expansion (an
   undefined `Define` or variable; httpd names it in AH00111);
-- a `RubyPassEnv` source that is undefined, or whose name contains `:`, `{`,
-  `}` or `$`.
+- a `RubyPassEnv` source that is undefined, has no value, or whose name
+  contains `:`, `{`, `}` or `$` (these errors don't repeat the line's
+  arguments, since a mistyped `${SOURCE}` would put a secret there).
 
 At child start, a value that can't be set (for example, one that isn't valid
 UTF-8 on Windows) is logged by name, and the app isn't loaded (503). Values

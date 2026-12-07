@@ -11,7 +11,7 @@
 #   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR]
 #   pwsh -File test\release-check.ps1 -RootResult C:\var\log\mod_rb-release\<run>\linux-root.txt
 #
-# Steps: preflight build format boundary exports rows-win lint-win crash-win
+# Steps: preflight build format boundary exports config rows-win lint-win crash-win
 #        linux-event linux-prefork (+ linux-root through -RootResult)
 # Results: C:\var\log\mod_rb-release\r<rev>-<yyyymmdd-HHmm>\ (each step's log,
 # results.json, summary.md). Exit 0 all passed, 1 any FAIL, 2 only the root
@@ -40,9 +40,9 @@ $Fns = 'C:\Users\example\.local\share\example\powershell\fns'
 $env:PATH = "C:\opt\ruby\current\bin;$env:PATH"
 . "$Root\test\rails\check\fixture.ps1"
 
-$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'rows-win', 'lint-win', 'crash-win', 'linux-event', 'linux-prefork')
+$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'config', 'rows-win', 'lint-win', 'crash-win', 'linux-event', 'linux-prefork')
 # Rough durations (s), for the soak window.
-$Est = @{ preflight = 10; build = 120; format = 10; boundary = 60; exports = 5; 'rows-win' = 240; 'lint-win' = 240
+$Est = @{ preflight = 10; build = 120; format = 10; boundary = 60; exports = 5; config = 15; 'rows-win' = 240; 'lint-win' = 240
           'crash-win' = 240; 'linux-event' = 600; 'linux-prefork' = 600 }
 # The Lint-everything run's known failures: Lint's InputWrapper has no rewind
 # (Rack 3 doesn't require it); Rails reads a chunked body whole to learn its
@@ -297,6 +297,46 @@ $Steps['exports'] = {
     if ($names.Count -eq 1 -and $names[0] -eq 'rb_module') { @{ status = 'PASS'; detail = 'rb_module only' } }
     else { @{ status = 'FAIL'; detail = "exports: $($names -join ', ')" } }
 }
+
+# Finding 45: httpd -t on generated configs. A RubyPassEnv whose source is
+# written as ${...} (the value then arrives as the source) must fail without
+# the value in httpd's output or log; an undefined source must fail; the
+# correct form must pass. The value is a random fake from a Define.
+$Steps['config'] = {
+    $tmp = Join-Path $env:TEMP "mod_rb-config-$RunId"; New-Item -ItemType Directory -Force $tmp | Out-Null
+    $fake = 'modrbfake' + (-join (1..16 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }))
+    $fwd = { param($p) $p -replace '\\', '/' }
+    # [the RubyPassEnv line, passes?, what it is]
+    $cases = @(
+        @('RubyPassEnv MODRB_X ${MODRB_FAKE_SRC}', $false, 'source as ${...}'),
+        @('RubyPassEnv MODRB_X x${MODRB_FAKE_SRC}x', $false, 'source as text around ${...}'),
+        @('RubyPassEnv ${MODRB_FAKE_SRC}', $false, 'one argument as ${...}'),
+        @('RubyPassEnv MODRB_X MODRB_NO_SUCH_SRC', $false, 'an undefined source'),
+        @('RubyPassEnv MODRB_X MODRB_FAKE_SRC', $true, 'the correct form'))
+    $o = Invoke-Logged 'config' {
+        $i = 0
+        foreach ($c in $cases) {
+            $i++
+            $conf = "$tmp\case$i.conf"; $elog = "$tmp\case$i.log"
+            @("ServerRoot `"$(& $fwd (Split-Path (Split-Path $FxHttpd)))`"", 'ServerName localhost', 'Listen 127.0.0.1:8095',
+              "ErrorLog `"$(& $fwd $elog)`"", "LoadModule rb_module `"$(& $fwd "$Root\build\mod_rb.so")`"",
+              "Define MODRB_FAKE_SRC $fake", $c[0]) | Set-Content $conf
+            $out = @(& $FxHttpd -f $conf -t 2>&1 | ForEach-Object { "$_" })
+            $code = $LASTEXITCODE
+            $all = ($out + @(if (Test-Path $elog) { Get-Content $elog })) -join "`n"
+            "== case $i ($($c[2])): exit $code"
+            $out
+            if ($all.Contains($fake)) { $script:cfgBad += "case $i ($($c[2])) printed the value" }
+            if ($c[1] -and ($code -ne 0 -or $all -notmatch 'Syntax OK')) { $script:cfgBad += "case $i ($($c[2])) did not pass" }
+            if (-not $c[1] -and ($code -eq 0 -or $all -notmatch 'RubyPassEnv\b.*:')) { $script:cfgBad += "case $i ($($c[2])) was not refused" }
+        }
+    }
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    $bad = @($script:cfgBad); $script:cfgBad = @()
+    if ($bad) { @{ status = 'FAIL'; detail = $bad -join '; ' } }
+    else { @{ status = 'PASS'; detail = "$($cases.Count) RubyPassEnv configs under httpd -t: 4 refused and 1 passed, none printed the value" } }
+}
+$script:cfgBad = @()
 
 $Steps['rows-win'] = {
     $r = Invoke-Rows 'rows-win' @()

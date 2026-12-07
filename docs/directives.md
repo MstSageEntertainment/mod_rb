@@ -54,9 +54,9 @@ Ruby VM with `RubyThreads` threads.
 
 Sets an environment variable in the child process before the Ruby VM starts,
 so `RUBYOPT`, `RUBYLIB`, `HOME`, `BUNDLE_GEMFILE`, `RAILS_ENV` and the like
-take effect for Ruby, Bundler and the app. On Windows the variable is visible
-to the whole child process (other modules too) and is inherited by the
-processes the app starts.
+take effect for Ruby, Bundler and the app. On every platform the variable is
+process-wide: the whole child process sees it (other modules too), and the
+processes the app starts inherit it.
 
 **Never put a secret in `RubyEnv`.** httpd stores the config line after
 `${...}` expansion, and mod_info's `/server-info?config` shows it. Use
@@ -303,6 +303,13 @@ How roots work:
   can race with a link swapped after the open.
 - **A section that sets any root replaces the list it inherits;** it doesn't
   add to it. So an inner location can narrow the list.
+- **Hard links are followed:** a hard link inside a root to a file elsewhere
+  is sent like any other file in the root (nginx and mod_xsendfile do the
+  same). Don't let other accounts create files in a root.
+- **Roots are resolved again at every start and restart.** A root and every
+  directory above it must not be writable by the server's account: otherwise
+  the app could replace one of them with a link and widen the root at the
+  next restart.
 
 ## App modes
 

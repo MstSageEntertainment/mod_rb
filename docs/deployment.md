@@ -79,6 +79,9 @@ sc.exe config myapp start= delayed-auto
 - **One account per service.** A service can't run as another service's
   virtual account (`sc config` fails with 1057). A companion service, such
   as a job runner, gets its own account.
+- **Not NetworkService:** under an account other services share, they share
+  the instance's abort counter and, without `RubyTempDir`, its spool
+  directory.
 - **Start order:** Automatic (Delayed Start) brings the instance up after the
   Automatic services (the front httpd, the database), in practice. For a
   strict order, use `sc.exe config myapp depend= Tcpip/httpd/mysql` with your
@@ -87,7 +90,15 @@ sc.exe config myapp start= delayed-auto
   on PATH.
 - **The abort counter:** the account needs write access to httpd's
   `DefaultRuntimeDir` (by default `logs\`, which httpd also uses for its pid
-  file). mod_rb keeps its abort counter there.
+  file). mod_rb keeps its abort counter in `mod_rb\` there.
+- **One runtime directory per instance:** set `DefaultRuntimeDir` for each
+  instance. Instances that share a ServerRoot would otherwise share it, and
+  a counter directory owned by another account, or a junction or link, is
+  refused at start.
+- **Never run a service's config from an administrator's console.** An
+  elevated `httpd -f <the service's config>` takes over the abort counter's
+  directory or file: the service then starts its count again, or refuses to
+  start. `httpd -t` is safe.
 
 ### Linux
 
@@ -109,7 +120,10 @@ sc.exe config myapp start= delayed-auto
   is still up to the directory's access list.
 - **`RubySendfileRoot`:** list only the directories the app really sends
   files from. A junction or symbolic link that leads out of a root is
-  refused.
+  refused, but a hard link is followed: don't let other accounts create
+  files in a root. A root and every directory above it must not be writable
+  by the service account, because roots are resolved again at every
+  restart.
 - **The installation itself** (httpd, its modules including `mod_rb.so`,
   Ruby and its gems): owned by administrators, read-only for the service
   accounts, so a compromised app can't replace code that runs with the
@@ -152,10 +166,16 @@ sc.exe config myapp start= delayed-auto
 - **Protect the `.env` file:** readable by the service account, owned by
   administrators. `RubyPassEnv` lines must come after the line that supplies
   their source.
-- **What mod_rb logs:** variable names and config file:line, never values.
+- **What mod_rb logs:** config file:line and a count of the variables set,
+  never names or values (a name mistyped as `${...}` would carry a value).
   The one exception is the Gemfile path in the config.ru startup notice.
   Don't run `httpd -S` or `-D DUMP_RUN_CFG` where others can read the
   output: they print `Define` values.
+- **Credentials reach the app:** the `Authorization` and
+  `Proxy-Authorization` headers are passed as `HTTP_AUTHORIZATION` and
+  `HTTP_PROXY_AUTHORIZATION`, as Puma does (httpd's CGI hides them). Behind
+  httpd's own Basic authentication the app therefore sees the password.
+  `REMOTE_USER` is not passed.
 
 ## 6. Logging
 
@@ -167,6 +187,9 @@ sc.exe config myapp start= delayed-auto
   in `log/` instead.
 - **Log rotation:** the error log's is httpd's (e.g. a piped logger). A
   Rails log file needs its own rotation.
+- **Who can read the error log:** it holds exception messages,
+  `rack.errors` and the app's stdout and stderr. Make it readable by the
+  service account and administrators only, not by all users.
 
 ## 7. Outgoing TLS from Ruby (Windows)
 
@@ -187,7 +210,18 @@ RubyEnv SSL_CERT_FILE "C:/opt/ssl/ca-bundle.crt"
 - **Uploads:** mod_rb reads the whole body before calling the app. Slow
   clients are stopped by mod_reqtimeout (`RequestReadTimeout`, 408). Large
   bodies are limited by `LimitRequestBody` (413) and spooled to
-  `RubyTempDir` past `RubyInputMemory`.
+  `RubyTempDir` past `RubyInputMemory`. A request that can't be served (the
+  app failed or isn't loaded, httpd is stopping, no worker thread is alive)
+  gets 503 before its body is read.
+- **Reading a spooled body line by line is slow:** `rack.input`'s `gets` and
+  `each` read it in small pieces, many times slower than from memory (still
+  bounded by `RubyTimeout`). `read` is not affected, and Rack's multipart
+  parser uses `read`. For an app that reads large bodies line by line, raise
+  `RubyInputMemory` or read in blocks.
+- **Large generated responses hold a worker thread** while the client reads
+  them, and a client that stops reading holds it until httpd's `Timeout`.
+  Size `RubyThreads` and `Timeout` for that, and send big files as files
+  (`send_file`, `X-Sendfile`): those free the worker at once.
 - **`RubyThreads`:** size it for the app's IO waits. Ruby's VM lock runs one
   thread at a time, and on Windows the single child is the whole instance.
 

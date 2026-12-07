@@ -1500,38 +1500,100 @@ static void modrb_tramp_install(server_rec *s) {
  */
 static const char *modrb_temp_dir = NULL;
 
+#ifdef _WIN32
+/* apr_os_file_put registers no cleanup on Windows (apr 1.7 file_io/win32/
+ * open.c:628-668): close the handle with the pool. A second close after an
+ * explicit apr_file_close is a no-op (the handle is INVALID by then). */
+static apr_status_t modrb_spool_cleanup(void *data) {
+    return apr_file_close(data);
+}
+#endif
+
 /*
- * A new spool file in dir, open for reading and writing, that nobody can
- * open by name afterwards and that goes away with its last handle: on
- * Windows apr_file_mktemp goes through apr_file_open (no mkstemp there), and
- * APR_FOPEN_DELONCLOSE becomes FILE_FLAG_DELETE_ON_CLOSE (apr 1.7 file_io/
- * win32/open.c:371-372), which the OS honours also when the process dies;
- * the file inherits dir's ACL. Elsewhere mkstemp creates it 0600 and it is
- * unlinked at once, as Puma does (client.rb:609-614).
+ * A new spool file in dir, open for reading and writing, that no other
+ * process can open and that goes away with its last handle.
+ *
+ * Windows (finding 43): CreateFileW with share mode 0, so every other open
+ * fails with a sharing violation while mod_rb holds it, an administrator's
+ * included (APR's open always shares read, write and delete). CREATE_NEW
+ * under a random name (retried if it exists), FILE_FLAG_DELETE_ON_CLOSE (the
+ * OS deletes it also when the process dies), FILE_ATTRIBUTE_TEMPORARY. Who
+ * may create names in dir is still dir's ACL; the file inherits it.
+ *
+ * Elsewhere mkstemp creates it 0600 and it is unlinked at once, as Puma does
+ * (client.rb:609-614).
  */
 static apr_status_t modrb_spool_create(apr_pool_t *p, const char *dir,
                                        apr_file_t **f) {
-    char *tmpl = apr_pstrcat(p, dir, "/mod_rb-XXXXXX", NULL);
-    apr_int32_t flags = APR_FOPEN_CREATE | APR_FOPEN_READ | APR_FOPEN_WRITE |
-                        APR_FOPEN_EXCL | APR_FOPEN_BINARY;
-    apr_status_t rv;
-
 #ifdef _WIN32
-    flags |= APR_FOPEN_DELONCLOSE;
-#endif
+    unsigned char rnd[8];
+    apr_status_t rv = APR_SUCCESS;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int tries;
 
-    rv = apr_file_mktemp(f, tmpl, flags, p);
+    for (tries = 0; tries < 16 && h == INVALID_HANDLE_VALUE; tries++) {
+        const char *name;
+        int wlen;
+        wchar_t *w;
 
-#ifndef _WIN32
+        rv = apr_generate_random_bytes(rnd, sizeof(rnd));
+        if (rv != APR_SUCCESS) {
+            return rv;
+        }
+        name = apr_psprintf(p, "%s/mod_rb-%02x%02x%02x%02x%02x%02x%02x%02x",
+                            dir, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5],
+                            rnd[6], rnd[7]);
+        wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+                                   NULL, 0);
+        if (wlen == 0) {
+            return APR_FROM_OS_ERROR(ERROR_NO_UNICODE_TRANSLATION);
+        }
+        w = apr_palloc(p, wlen * sizeof(wchar_t));
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, w, wlen);
+
+        h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                        NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+
+            rv = APR_FROM_OS_ERROR(e);
+            if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) {
+                return rv;
+            }
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        return rv;
+    }
+
+    rv = apr_os_file_put(
+        f, &h, APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_BINARY, p);
+    if (rv != APR_SUCCESS) {
+        CloseHandle(h);
+        return rv;
+    }
+    apr_pool_cleanup_register(p, *f, modrb_spool_cleanup,
+                              apr_pool_cleanup_null);
+
+    return APR_SUCCESS;
+#else
+    char *tmpl = apr_pstrcat(p, dir, "/mod_rb-XXXXXX", NULL);
+    apr_status_t rv =
+        apr_file_mktemp(f, tmpl,
+                        APR_FOPEN_CREATE | APR_FOPEN_READ | APR_FOPEN_WRITE |
+                            APR_FOPEN_EXCL | APR_FOPEN_BINARY,
+                        p);
+
     if (rv == APR_SUCCESS) {
         rv = apr_file_remove(tmpl, p);
         if (rv != APR_SUCCESS) {
             apr_file_close(*f);
         }
     }
-#endif
 
     return rv;
+#endif
 }
 
 static void modrb_temp_dir_init(apr_pool_t *p, server_rec *s,

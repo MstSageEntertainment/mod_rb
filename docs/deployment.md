@@ -104,8 +104,9 @@ sc.exe config myapp start= delayed-auto
 - **Writable by the service account:** the app's `tmp/` and `log/` (and
   `storage/` for Rails' disk service) only.
 - **`RubyTempDir`:** a directory writable only by the service account and
-  administrators. On Windows the spool files take the directory's access
-  list and their names are predictable: the access list is the protection.
+  administrators. On Windows a spool file is opened exclusively, so no
+  other process can open it while it is in use; who can create files there
+  is still up to the directory's access list.
 - **`RubySendfileRoot`:** list only the directories the app really sends
   files from. A junction or symbolic link that leads out of a root is
   refused.

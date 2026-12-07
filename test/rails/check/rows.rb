@@ -517,6 +517,28 @@ row "heavy: spooled body, the file exists only during the request", heavy: true 
   # sleep:2 is within RubyTimeout, so the action answers after it.
   [r, { status: 200, check: spool_check.call(->(_) { !SPOOL || seen == want_seen || "seen #{seen} during the request (want #{want_seen})" }) }]
 end
+# Finding 43: on Windows the spool file is created with no sharing, so no
+# other process (an administrator's included) can open it while mod_rb holds
+# it. Elsewhere it is unlinked at once and has no name to open.
+if Gem.win_platform? && SPOOL
+  row "heavy: spooled body, no other process can open the file", heavy: true do
+    t = Thread.new do
+      exchange("post", "/heavy/raw_fail?after=0&then=sleep:2", headers: { "Content-Type" => "application/octet-stream" },
+               body: Random.new(14).bytes(1 << 20), read_timeout: 20)
+    end
+    sleep 1.0
+    # SHARE_DELETE: the file is delete-on-close, so an opener must share
+    # delete to get past that alone (as the finding's probe did).
+    opened = spool_files.map do |n|
+      File.open(File.join(SPOOL, n), File::RDONLY | File::BINARY | File::SHARE_DELETE) { |f| "read #{f.read(16).to_s.bytesize} bytes" }
+    rescue SystemCallError => e
+      e.class.name
+    end
+    r = t.value
+    want = ["Errno::EACCES"]
+    [r, { status: 200, check: spool_check.call(->(_) { opened == want || "opened during the request: #{opened.inspect} (want #{want.inspect})" }) }]
+  end
+end
 row "heavy: client hangs up halfway through a spooled upload", heavy: true do
   r = raw_exchange("POST #{BASE.path}/heavy/raw HTTP/1.1\r\nHost: #{BASE.host}\r\nContent-Type: application/octet-stream\r\n" \
                    "Content-Length: 2000000\r\n\r\n", body: Random.new(13).bytes(1_000_000), hang_up: true)

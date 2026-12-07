@@ -125,11 +125,13 @@ directory and a console httpd in the directory it was started from.
 `RubyTempDir dir`. Default: the process's temp directory.
 
 Where request bodies larger than `RubyInputMemory` are spooled, one file per
-request named `mod_rb-XXXXXX`:
+request named `mod_rb-` and random characters:
 
-- **On Windows** the file is deleted when its last handle closes (also when
-  the process is killed), and no other process can open it. It gets the
-  directory's access list.
+- **On Windows** the file is opened exclusively: while mod_rb holds it, no
+  other process can open it, an administrator's included. It is deleted when
+  its handle closes (also when the process is killed). It gets the
+  directory's access list, and that list still decides who can create or
+  delete names in the directory.
 - **On Unix** it is created with mode 0600 and unlinked at once.
 
 Rules:

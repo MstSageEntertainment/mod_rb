@@ -10,6 +10,7 @@
 /* MultiByteToWideChar, SecureZeroMemory, GetFinalPathNameByHandleW */
 #include <windows.h>
 #else
+#include <fcntl.h>  /* fcntl, O_NONBLOCK */
 #include <limits.h> /* PATH_MAX */
 #include <unistd.h> /* readlink */
 #endif
@@ -672,6 +673,237 @@ static const char *modrb_final_path_file(apr_pool_t *p, apr_file_t *f,
 #endif
 }
 
+/*
+ * One RubySendfileRoot. Finding 39: a path is first checked by its name
+ * against the root's two spellings, the configured one and the final one,
+ * with no filesystem call, so a path outside every root gets the same answer
+ * whether or not it exists, and nothing outside is ever opened (a share, a
+ * named pipe, a device, a FIFO). The opened file is then checked against
+ * the final path, as before.
+ */
+typedef struct {
+    const char *final; /* as modrb_final_path_handle (or realpath) gives it */
+#ifdef _WIN32
+    const wchar_t *spelled[2]; /* modrb_win_norm's form, UTF-16; or NULL */
+#else
+    const char *spelled[2];
+#endif
+} modrb_root_t;
+
+#ifdef _WIN32
+/* Reserved device names: Windows opens the device for them in any directory,
+ * with any extension and trailing spaces ("nul .txt"), in any case. */
+static const char *const modrb_dos_devices[] = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", NULL};
+
+static int modrb_win_device(const char *seg, apr_size_t len) {
+    apr_size_t n = 0;
+    const unsigned char *u = (const unsigned char *)seg;
+    int i;
+
+    while (n < len && seg[n] != '.') {
+        n++;
+    }
+
+    while (n > 0 && seg[n - 1] == ' ') {
+        n--;
+    }
+
+    for (i = 0; modrb_dos_devices[i] != NULL; i++) {
+        if (strlen(modrb_dos_devices[i]) == n &&
+            strncasecmp(seg, modrb_dos_devices[i], n) == 0) {
+            return 1;
+        }
+    }
+
+    if (n < 4 ||
+        (strncasecmp(seg, "COM", 3) != 0 && strncasecmp(seg, "LPT", 3) != 0)) {
+        return 0;
+    }
+
+    /* COM0-COM9, LPT0-LPT9, and the superscript digits 1-3 (UTF-8 C2 B9,
+     * C2 B2, C2 B3) that Windows also treats as devices. */
+    if (n == 4) {
+        return u[3] >= '0' && u[3] <= '9';
+    }
+
+    return n == 5 && u[3] == 0xC2 &&
+           (u[4] == 0xB9 || u[4] == 0xB2 || u[4] == 0xB3);
+}
+
+/* A name Windows would open under another name than the one checked, or
+ * not as a file: a trailing dot or space (Win32 strips them), a stream
+ * (":"), a wildcard or control character, a device name. */
+static int modrb_win_bad_seg(const char *seg, apr_size_t len) {
+    apr_size_t i;
+
+    if (len == 0 || seg[len - 1] == '.' || seg[len - 1] == ' ') {
+        return 1;
+    }
+
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)seg[i];
+
+        if (c < 0x20 || strchr("<>:\"|?*", c) != NULL) {
+            return 1;
+        }
+    }
+
+    return modrb_win_device(seg, len);
+}
+
+/*
+ * Finding 39: a Windows path in one spelling, from the string alone (no
+ * filesystem call): X:\a\b or \\server\share\a\b, every separator a single
+ * backslash, no "." segments, each ".." applied. NULL when it is anything
+ * else: *relative is set for a drive-relative (C:a) or rooted (\a) path;
+ * otherwise it is refused as outside: \\?\ and \\.\ (which skip Win32's own
+ * normalization), a ".." above the drive or share, or a segment that
+ * modrb_win_bad_seg refuses. The file is then opened by this spelling.
+ */
+static char *modrb_win_norm(apr_pool_t *p, const char *path, int *relative) {
+    apr_size_t len = strlen(path);
+    char *in = apr_pstrmemdup(p, path, len);
+    char *out = apr_palloc(p, len + 2);
+    apr_size_t o, base;
+    char *s;
+
+    *relative = 0;
+    for (s = in; *s != '\0'; s++) {
+        if (*s == '/') {
+            *s = '\\';
+        }
+    }
+
+    if (((in[0] | 0x20) >= 'a' && (in[0] | 0x20) <= 'z') && in[1] == ':') {
+        if (in[2] != '\\') {
+            *relative = 1;
+            return NULL;
+        }
+
+        out[0] = in[0];
+        out[1] = ':';
+        o = 2;
+        s = in + 3;
+    } else if (in[0] == '\\' && in[1] == '\\') {
+        char *server = in + 2;
+        char *share = strchr(server, '\\');
+        char *end;
+
+        /* "?" and "." as the server are \\?\ and \\.\ (refused by
+         * modrb_win_bad_seg); neither name may be empty. */
+        if (share == NULL ||
+            modrb_win_bad_seg(server, (apr_size_t)(share - server))) {
+            return NULL;
+        }
+
+        share++;
+        end = strchr(share, '\\');
+        if (end == NULL) {
+            end = share + strlen(share);
+        }
+
+        if (modrb_win_bad_seg(share, (apr_size_t)(end - share))) {
+            return NULL;
+        }
+
+        o = (apr_size_t)(end - in);
+        memcpy(out, in, o);
+        s = *end != '\0' ? end + 1 : end;
+    } else {
+        *relative = 1;
+        return NULL;
+    }
+
+    base = o;
+    while (*s != '\0') {
+        char *e = strchr(s, '\\');
+        apr_size_t n = e != NULL ? (apr_size_t)(e - s) : strlen(s);
+
+        if (n == 0 || (n == 1 && s[0] == '.')) {
+            /* a repeated separator or "." */
+        } else if (n == 2 && s[0] == '.' && s[1] == '.') {
+            if (o == base) {
+                return NULL; /* above the drive or share */
+            }
+
+            while (out[o - 1] != '\\') {
+                o--;
+            }
+            o--;
+        } else {
+            if (modrb_win_bad_seg(s, n)) {
+                return NULL;
+            }
+
+            out[o++] = '\\';
+            memcpy(out + o, s, n);
+            o += n;
+        }
+
+        s += n;
+        if (*s != '\0') {
+            s++;
+        }
+    }
+
+    if (o == base) {
+        out[o++] = '\\'; /* X:\ or \\server\share\ */
+    }
+    out[o] = '\0';
+
+    return out;
+}
+
+/* UTF-8 to UTF-16, *n its length without the NUL. NULL if not UTF-8. */
+static wchar_t *modrb_wide(apr_pool_t *p, const char *s, int *n) {
+    int len =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    wchar_t *w;
+
+    if (len <= 0) {
+        return NULL;
+    }
+
+    w = apr_palloc(p, (apr_size_t)len * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, len);
+    *n = len - 1;
+
+    return w;
+}
+
+/* A final path (\\?\C:\a, \\?\UNC\server\share\a) as modrb_win_norm spells
+ * it, in UTF-16; NULL if it can't be. */
+static const wchar_t *modrb_win_spelling(apr_pool_t *p, const char *path) {
+    char *norm;
+    int relative;
+    int n;
+
+    if (strncmp(path, "\\\\?\\UNC\\", 8) == 0) {
+        path = apr_pstrcat(p, "\\\\", path + 8, NULL);
+    } else if (strncmp(path, "\\\\?\\", 4) == 0) {
+        path += 4;
+    }
+
+    norm = modrb_win_norm(p, path, &relative);
+
+    return norm != NULL ? modrb_wide(p, norm, &n) : NULL;
+}
+
+/* path (n units) is root or lies below it, in any case: the file systems'
+ * own comparison (CompareStringOrdinal ignoring case), whole names only. */
+static int modrb_win_under(const wchar_t *path, int n, const wchar_t *root) {
+    int len = (int)wcslen(root);
+
+    if (len == 0 || n < len ||
+        CompareStringOrdinal(path, len, root, len, TRUE) != CSTR_EQUAL) {
+        return 0;
+    }
+
+    return root[len - 1] == L'\\' || n == len || path[len] == L'\\';
+}
+#endif
+
 /* path is root itself or lies below it. Both are final paths. */
 static int modrb_path_under(const char *path, const char *root) {
     apr_size_t n = strlen(root);
@@ -691,8 +923,9 @@ static int modrb_path_under(const char *path, const char *root) {
  * RubySendfileRoot <dir> (step 5c): a directory whose files the app may hand
  * to httpd to send, as a body's to_path or an X-Sendfile header. Repeatable;
  * a section that sets any replaces the outer section's list. Relative paths
- * resolve against ServerRoot. The directory must exist; its final path
- * (junctions and symlinks resolved) is what files are checked against.
+ * resolve against ServerRoot. The directory must exist. A path must name it
+ * as configured or by its final path (junctions and symlinks resolved), and
+ * the opened file's final path must lie under the final path (finding 39).
  */
 static const char *modrb_add_sendfile_root(cmd_parms *cmd, void *dcfg,
                                            const char *arg) {
@@ -701,6 +934,7 @@ static const char *modrb_add_sendfile_root(cmd_parms *cmd, void *dcfg,
     apr_status_t rv;
     const char *dir;
     const char *final;
+    modrb_root_t *root;
 
     dir = ap_server_root_relative(cmd->pool, arg);
     if (dir == NULL) {
@@ -725,12 +959,36 @@ static const char *modrb_add_sendfile_root(cmd_parms *cmd, void *dcfg,
                             dir);
     }
 
-    if (cfg->sendfile_roots == NULL) {
-        cfg->sendfile_roots =
-            apr_array_make(cmd->pool, 2, sizeof(const char *));
+    root = apr_pcalloc(cmd->pool, sizeof(*root));
+    root->final = final;
+#ifdef _WIN32
+    {
+        int relative;
+        int n;
+        const char *norm = modrb_win_norm(cmd->pool, dir, &relative);
+
+        root->spelled[0] =
+            norm != NULL ? modrb_wide(cmd->pool, norm, &n) : NULL;
+        root->spelled[1] = modrb_win_spelling(cmd->pool, final);
+    }
+#else
+    root->spelled[0] = dir;
+    root->spelled[1] = final;
+#endif
+
+    if (root->spelled[0] == NULL && root->spelled[1] == NULL) {
+        return apr_psprintf(cmd->pool,
+                            "RubySendfileRoot: %s has no spelling a file's "
+                            "path could be checked against",
+                            dir);
     }
 
-    APR_ARRAY_PUSH(cfg->sendfile_roots, const char *) = final;
+    if (cfg->sendfile_roots == NULL) {
+        cfg->sendfile_roots =
+            apr_array_make(cmd->pool, 2, sizeof(modrb_root_t *));
+    }
+
+    APR_ARRAY_PUSH(cfg->sendfile_roots, modrb_root_t *) = root;
 
     return NULL;
 }
@@ -753,22 +1011,87 @@ const char *modrb_file_rc_text(modrb_file_rc_t rc) {
 }
 
 /*
- * Step 5c: open path for a file response, if it is a regular file whose
- * final path lies under one of roots. Called by the worker before the
- * commit, without the GVL; the file lives in r->pool, as with httpd's own
- * default handler, so core's setaside of file buckets and the pool's
- * cleanup handle its lifetime (never closed explicitly once sent). On
- * Windows APR opens with FILE_SHARE_DELETE (apr open.c:345-346), so the app
- * may delete the file while it is being sent.
+ * Finding 39: path's spelling for the open, if it names a file under one of
+ * roots by the root's configured or final spelling (no filesystem call).
+ * NULL with *rc set otherwise. Windows: modrb_win_norm, compared ignoring
+ * case. Unix: apr_filepath_merge's NOTABOVEROOT test (a plain string
+ * compare, whole names only, ".." applied by name), case-sensitive.
+ */
+static const char *modrb_root_spelling(apr_pool_t *p,
+                                       const apr_array_header_t *roots,
+                                       const char *path, modrb_file_rc_t *rc) {
+    int i, j;
+#ifdef _WIN32
+    int relative;
+    int n;
+    const wchar_t *w;
+    const char *norm = modrb_win_norm(p, path, &relative);
+
+    if (norm == NULL) {
+        *rc = relative ? MODRB_FILE_RELATIVE : MODRB_FILE_OUTSIDE;
+        return NULL;
+    }
+
+    w = modrb_wide(p, norm, &n);
+    for (i = 0; w != NULL && i < roots->nelts; i++) {
+        const modrb_root_t *root = APR_ARRAY_IDX(roots, i, modrb_root_t *);
+
+        for (j = 0; j < 2; j++) {
+            if (root->spelled[j] != NULL &&
+                modrb_win_under(w, n, root->spelled[j])) {
+                return norm;
+            }
+        }
+    }
+#else
+    char *norm;
+
+    /* merge would take a relative path as one below the root */
+    if (path[0] != '/') {
+        *rc = MODRB_FILE_RELATIVE;
+        return NULL;
+    }
+
+    for (i = 0; i < roots->nelts; i++) {
+        const modrb_root_t *root = APR_ARRAY_IDX(roots, i, modrb_root_t *);
+
+        for (j = 0; j < 2; j++) {
+            if (apr_filepath_merge(&norm, root->spelled[j], path,
+                                   APR_FILEPATH_NOTABOVEROOT |
+                                       APR_FILEPATH_NOTRELATIVE,
+                                   p) == APR_SUCCESS) {
+                return norm;
+            }
+        }
+    }
+#endif
+
+    *rc = MODRB_FILE_OUTSIDE;
+
+    return NULL;
+}
+
+/*
+ * Step 5c: open path for a file response, if it is a regular file under one
+ * of roots: by its name first (modrb_root_spelling, which also gives the
+ * spelling that is opened), then by the opened file's final path. Called by
+ * the worker before the commit, without the GVL; the file lives in r->pool,
+ * as with httpd's own default handler, so core's setaside of file buckets
+ * and the pool's cleanup handle its lifetime (never closed explicitly once
+ * sent). On Windows APR opens with FILE_SHARE_DELETE (apr open.c:345-346),
+ * so the app may delete the file while it is being sent. On Unix the open is
+ * non-blocking, so a FIFO with no writer is refused at once instead of
+ * holding the worker; a regular file gets blocking mode back.
  */
 modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
                                 const char *path, apr_file_t **fp,
                                 apr_off_t *len, apr_status_t *rv) {
-    const char *rootpart;
-    const char *rest = path;
+    modrb_file_rc_t rc;
     const char *final;
     apr_file_t *f;
     apr_finfo_t finfo;
+    apr_int32_t flags =
+        APR_FOPEN_READ | APR_FOPEN_BINARY | APR_FOPEN_SENDFILE_ENABLED;
     int i;
 
     *rv = APR_SUCCESS;
@@ -778,14 +1101,16 @@ modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
         return MODRB_FILE_OUTSIDE;
     }
 
-    if (apr_filepath_root(&rootpart, &rest, 0, r->pool) != APR_SUCCESS) {
-        return MODRB_FILE_RELATIVE;
+    path = modrb_root_spelling(r->pool, roots, path, &rc);
+    if (path == NULL) {
+        return rc;
     }
 
-    *rv = apr_file_open(&f, path,
-                        APR_FOPEN_READ | APR_FOPEN_BINARY |
-                            APR_FOPEN_SENDFILE_ENABLED,
-                        APR_OS_DEFAULT, r->pool);
+#ifndef _WIN32
+    flags |= APR_FOPEN_NONBLOCK;
+#endif
+
+    *rv = apr_file_open(&f, path, flags, APR_OS_DEFAULT, r->pool);
     if (*rv != APR_SUCCESS) {
         apr_status_t srv = apr_stat(&finfo, path, APR_FINFO_TYPE, r->pool);
 
@@ -812,6 +1137,23 @@ modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
         return MODRB_FILE_NOT_REGULAR;
     }
 
+#ifndef _WIN32
+    {
+        apr_os_file_t fd;
+        int fl = -1;
+
+        if (apr_os_file_get(&fd, f) == APR_SUCCESS) {
+            fl = fcntl(fd, F_GETFL);
+        }
+
+        if (fl == -1 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) == -1) {
+            *rv = fl == -1 ? APR_EGENERAL : APR_FROM_OS_ERROR(errno);
+            apr_file_close(f);
+            return MODRB_FILE_ERROR;
+        }
+    }
+#endif
+
     final = modrb_final_path_file(r->pool, f, path);
     if (final == NULL) {
         apr_file_close(f);
@@ -819,7 +1161,9 @@ modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
     }
 
     for (i = 0; i < roots->nelts; i++) {
-        if (modrb_path_under(final, APR_ARRAY_IDX(roots, i, const char *))) {
+        const modrb_root_t *root = APR_ARRAY_IDX(roots, i, modrb_root_t *);
+
+        if (modrb_path_under(final, root->final)) {
             *fp = f;
             *len = finfo.size;
             return MODRB_FILE_OK;

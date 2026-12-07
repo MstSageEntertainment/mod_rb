@@ -135,9 +135,10 @@ typedef struct {
     int idle_timeout; /* RubyIdleTimeout: longest gap once it started; -1:
                          unset (RubyTimeout's value) */
     apr_off_t input_memory; /* RubyInputMemory; -1: unset (the default) */
-    /* RubySendfileRoot (step 5c): the directories' canonical final paths
-     * (const char *), resolved at config time. NULL: none set here (the
-     * parent's list applies); a section that sets any replaces it. */
+    /* RubySendfileRoot (step 5c): the directories (modrb_root_t *, private
+     * to mod_rb.c: the configured and the final spelling, resolved at
+     * config time). NULL: none set here (the parent's list applies); a
+     * section that sets any replaces it. */
     apr_array_header_t *sendfile_roots;
 } modrb_dir_cfg_t;
 
@@ -323,7 +324,7 @@ typedef enum {
     MODRB_FILE_RELATIVE,    /* not an absolute path */
     MODRB_FILE_NOT_FOUND,   /* no such file (or a path component is missing) */
     MODRB_FILE_NOT_REGULAR, /* a directory, device, pipe... */
-    MODRB_FILE_OUTSIDE,     /* its final path is under no RubySendfileRoot */
+    MODRB_FILE_OUTSIDE,     /* its name or final path is under no root */
     MODRB_FILE_ERROR        /* anything else; see rv */
 } modrb_file_rc_t;
 

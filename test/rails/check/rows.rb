@@ -548,6 +548,73 @@ end
     [r, { mod_rb: { status: status, check: no_xsendfile }, puma: { info: true } }]
   end
 end
+# Finding 39: the path is checked against the roots before anything touches
+# the filesystem, so a file outside every root gets one answer (500) whether
+# or not it exists, nothing is opened over the network (UNC, named pipes) and
+# a FIFO with no writer is never waited on. Spellings of an inside path that
+# Windows treats as the same (case, backslashes) still pass. The h_ kinds are
+# the checker's hostile spellings (SendfileController::HOSTILE). [name, kind,
+# status, platform (nil: both; a row for one platform isn't defined on the
+# other, so rows-win's INFO gate holds), max seconds, the reason mod_rb logs (checked
+# with --error-log): :outside, :relative, :not_regular].
+WIN = Gem.win_platform?
+XSF_REASON = { outside: "outside every RubySendfileRoot", relative: "not an absolute path",
+               not_regular: "not a regular file" }.freeze
+[["a missing file outside the roots", "outside_missing", 500, nil, nil, :outside],
+ ["inside/../outside", "dotdot", 500, nil, nil, :outside],
+ ["inside, spelled in upper case", "case", 200, :win, nil, nil],
+ ["inside, with backslashes", "backslash", 200, :win, nil, nil],
+ ["a missing file over UNC", "unc_missing", 500, :win, 2, :outside],
+ ["a named pipe over UNC", "pipe", 500, :win, 2, :outside],
+ ["a FIFO with no writer", "fifo", 500, :unix, 2, :not_regular],
+ ["hostile: inside/./file", "h_dot", 200, nil, nil, nil],
+ ["hostile: inside//file", "h_double_sep", 200, nil, nil, nil],
+ ["hostile: inside/../inside/file", "h_dotdot_back", 200, nil, nil, nil],
+ ["hostile: .. above the drive root", "h_root_dotdot", 500, :win, nil, :outside],
+ ["hostile: /.. at the file system root (POSIX: the same file)", "h_root_dotdot", 200, :unix, nil, nil],
+ ["hostile: mixed separators, inside", "h_mixed_in", 200, :win, nil, nil],
+ ["hostile: mixed separators, ..\\outside", "h_mixed_out", 500, :win, nil, :outside],
+ ["hostile: UNC to an inside file (no UNC root)", "h_unc_inside", 500, :win, 2, :outside],
+ ["hostile: .. at the share root", "h_share_dotdot", 500, :win, 2, :outside],
+ ["hostile: trailing dot", "h_trailing_dot", 500, :win, nil, :outside],
+ ["hostile: trailing space", "h_trailing_space", 500, :win, nil, :outside],
+ ["hostile: a directory with a trailing dot", "h_dir_dot", 500, :win, nil, :outside],
+ ["hostile: ::$DATA", "h_ads_data", 500, :win, nil, :outside],
+ ["hostile: a named stream", "h_ads_named", 500, :win, nil, :outside],
+ ["hostile: \\\\?\\ prefix", "h_verbatim", 500, :win, nil, :outside],
+ ["hostile: //?/ prefix", "h_verbatim_fwd", 500, :win, nil, :outside],
+ ["hostile: \\\\.\\ prefix", "h_device_ns", 500, :win, nil, :outside],
+ ["hostile: drive-relative C:file", "h_drive_relative", 500, :win, nil, :relative],
+ ["hostile: rooted \\file (no drive)", "h_rooted", 500, :win, nil, :relative],
+ ["hostile: device NUL.txt", "h_nul_ext", 500, :win, 2, :outside],
+ ["hostile: device con", "h_con", 500, :win, 2, :outside],
+ ["hostile: device COM1.bin", "h_com1_ext", 500, :win, 2, :outside],
+ ["hostile: device LPT¹", "h_lpt_sup", 500, :win, 2, :outside],
+ ["hostile: device 'Nul .txt'", "h_nul_space_ext", 500, :win, 2, :outside],
+ ["hostile: device AUX as a directory", "h_aux_dir", 500, :win, 2, :outside],
+ ["hostile: device CONIN$", "h_conin", 500, :win, 2, :outside],
+ ["hostile: a wildcard", "h_wildcard", 500, :win, nil, :outside],
+ ["hostile: 8.3 short name (the root is configured long)", "h_short", 500, :win, nil, :outside]].each do |name, kind, status, os, max, why|
+  next if (os == :win && !WIN) || (os == :unix && WIN) # the other platform's: no row
+
+  row "heavy: X-Sendfile #{name}", heavy: true do
+    off = output_rows? ? log_size : 0
+    r = exchange("get", "/heavy/sf/xsendfile?kind=#{kind}&mb=1", read_timeout: 20)
+    next [r, { info: true }] if r[:status] == 409 # h_short: no 8.3 name on this volume
+
+    reason = ->(x) do
+      next no_xsendfile.(x) unless why && output_rows? && no_xsendfile.(x) == true
+
+      want = XSF_REASON.fetch(why)
+      got = log_since(off).grep(/X-Sendfile /).map { |l| l[/X-Sendfile .*/] }
+      got.any? { |l| l.end_with?(": #{want}") } || "logged #{got.last.to_s[-80..] || got.last.inspect}, want #{want}"
+    end
+    exp = { status: status, check: reason }
+    exp[:max_total] = max if max
+    exp.merge!(framing: :length, bytes: 1 << 20, sha256: fixture_sha(1 << 20)) if status == 200
+    [r, { mod_rb: exp, puma: { info: true } }]
+  end
+end
 row "heavy: X-Sendfile in a narrowed location (its root)", heavy: true do
   r = exchange("get", "/heavy/sf/narrow/xsendfile?kind=narrow&mb=1")
   [r, { mod_rb: { status: 200, framing: :length, bytes: 1 << 20, sha256: fixture_sha(1 << 20), check: no_xsendfile },

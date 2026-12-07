@@ -259,18 +259,35 @@ A directory whose regular files httpd may send for the app. Two cases use it:
   is read through `each` instead.
 - **An `X-Sendfile: /absolute/path` response header,** at any status. The
   header is always removed. These are 500 with one log line: no roots, a
-  relative path, a path outside every root, a directory or other non-regular
-  file, or a 206 / `Content-Range` response. A missing file is 404.
+  relative path, a path outside every root (whether or not the file exists),
+  a directory or other non-regular file, or a 206 / `Content-Range`
+  response. A missing file inside a root is 404.
 
 How roots work:
 
-- **Canonicalized at config time:** each root must exist and be a directory,
-  and its final path is used (Windows: the handle's final path; Unix:
+- **Resolved at config time:** each root must exist and be a directory. Its
+  final path is also kept (Windows: the handle's final path; Unix:
   `realpath`).
-- **Files are checked after opening,** on the handle's own final path, so a
-  junction or symbolic link that leads out of a root is outside it. Other
-  Unix systems than Linux check `realpath` of the name instead, which can
-  race with a link swapped after the open.
+- **Configure a root by the path the app uses to reach it.** A path is
+  checked by its name first, before anything is opened: it must lie under a
+  root as configured or under the root's final path. A path that reaches a
+  root only through another spelling (a junction or symbolic link elsewhere,
+  a share, an 8.3 short name on Windows) is refused. So nothing outside the
+  roots is ever opened, not a network share, a named pipe, a device or a
+  FIFO.
+- **How names compare:** `.` and `..` are applied to the name itself, and a
+  `..` above the drive or share root is refused. On Windows `/` and `\` are
+  the same separator and case doesn't matter. A `\\server\share` path only
+  matches a root configured on a share. These are refused: `\\?\` and `\\.\`
+  paths, drive-relative paths (`C:file`), alternate data streams (`:`), names
+  ending in a dot or space, wildcards, and reserved device names (`CON`,
+  `NUL`, `COM1`, `LPT1` and the rest, with or without an extension). On
+  Unix the comparison is case-sensitive, and the file is opened without
+  waiting, so a FIFO is refused at once.
+- **Files are checked again after opening,** on the handle's own final path,
+  so a junction or symbolic link that leads out of a root is outside it.
+  Other Unix systems than Linux check `realpath` of the name instead, which
+  can race with a link swapped after the open.
 - **A section that sets any root replaces the list it inherits;** it doesn't
   add to it. So an inner location can narrow the list.
 
@@ -310,6 +327,6 @@ was built against.
 |---|---|
 | 503 | No `RubyApp`, or the app failed to load; the request queue is full; `RubyTimeout` ran out while the request was queued; no worker thread is alive; httpd is stopping; the app aborted too often (`RubyAppAbort`) |
 | 500 | The app raised, timed out or returned an invalid response before its response started; its worker thread was killed; an `X-Sendfile` outside every root; a request body that couldn't be spooled |
-| 404 | An `X-Sendfile` file that doesn't exist |
+| 404 | An `X-Sendfile` file inside a root that doesn't exist |
 | 408, 413 | From httpd while mod_rb reads the body: mod_reqtimeout's limit or `LimitRequestBody` |
 | (cut off) | The app failed after its response started: the client gets an incomplete response (HTTP/1.1 chunked without its last chunk, then the connection closes; HTTP/2 resets the stream). The access log keeps the app's status |

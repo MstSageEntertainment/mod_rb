@@ -80,17 +80,18 @@ A `RubyPassEnv` line must come after the `Define` or `DotEnv` line that
 supplies its source. Write the source as a name (`RubyPassEnv NAME SOURCE`),
 not as `${SOURCE}`: httpd would put the value itself on the line. mod_rb
 then refuses the line without printing it, but the error can only give the
-file and line.
+file and line. The same goes for NAME in both directives.
 
 ### Checks for RubyEnv and RubyPassEnv
 
 These are config errors:
 
-- an empty name or one containing `=`;
+- a name that isn't a portable variable name: a letter or `_`, then letters,
+  digits and `_` (a name written as `${...}` would be a value);
 - an empty value (an environment variable can't be empty on Windows);
 - a name set twice, by either directive (case-insensitive on Windows, where
-  `Path` and `PATH` are one variable); the error names the first file and
-  line;
+  `Path` and `PATH` are one variable); the error gives the first line's file
+  and line;
 - a `RubyEnv` value that still contains `${...}` after expansion (an
   undefined `Define` or variable; httpd names it in AH00111);
 - a `RubyPassEnv` source that is undefined, has no value, or whose name
@@ -98,8 +99,11 @@ These are config errors:
   arguments, since a mistyped `${SOURCE}` would put a secret there).
 
 At child start, a value that can't be set (for example, one that isn't valid
-UTF-8 on Windows) is logged by name, and the app isn't loaded (503). Values
-are never logged or put into error messages; names, file and line are.
+UTF-8 on Windows) is logged with its directive's file and line, and the app
+isn't loaded (503). The startup notice gives only a count
+(`environment set: 3 variables`). Neither values nor names are logged or put
+into error messages, since a mistyped `${...}` turns either into a secret;
+httpd's own error gives the file and line.
 
 ### RubyAppDir
 

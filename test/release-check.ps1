@@ -298,29 +298,34 @@ $Steps['exports'] = {
     else { @{ status = 'FAIL'; detail = "exports: $($names -join ', ')" } }
 }
 
-# Finding 45: httpd -t on generated configs. A RubyPassEnv whose source is
-# written as ${...} (the value then arrives as the source) must fail without
-# the value in httpd's output or log; an undefined source must fail; the
-# correct form must pass. The value is a random fake from a Define.
+# Findings 45 and 48: httpd -t on generated configs, then one started
+# instance. httpd expands ${...} before mod_rb sees a line, so a RubyPassEnv
+# source or a RubyEnv/RubyPassEnv name written as ${...} arrives as the
+# value. It must be refused (or, a name that looks like a variable name,
+# set) without the value in httpd's output or log; an undefined source must
+# fail; the correct form must pass. The values are random fakes from Defines.
 $Steps['config'] = {
     $tmp = Join-Path $env:TEMP "mod_rb-config-$RunId"; New-Item -ItemType Directory -Force $tmp | Out-Null
     $fake = 'modrbfake' + (-join (1..16 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }))
     $fwd = { param($p) $p -replace '\\', '/' }
-    # [the RubyPassEnv line, passes?, what it is]
+    $head = { param($elog) @("ServerRoot `"$(& $fwd (Split-Path (Split-Path $FxHttpd)))`"", 'ServerName localhost',
+        'Listen 127.0.0.1:8095', "ErrorLog `"$(& $fwd $elog)`"", "LoadModule rb_module `"$(& $fwd "$Root\build\mod_rb.so")`"",
+        "Define MODRB_FAKE_SRC $fake", "Define MODRB_FAKE_ODD $fake-x") }
+    # [the line, passes?, what it is]; MODRB_FAKE_ODD's value isn't a variable name
     $cases = @(
         @('RubyPassEnv MODRB_X ${MODRB_FAKE_SRC}', $false, 'source as ${...}'),
         @('RubyPassEnv MODRB_X x${MODRB_FAKE_SRC}x', $false, 'source as text around ${...}'),
         @('RubyPassEnv ${MODRB_FAKE_SRC}', $false, 'one argument as ${...}'),
         @('RubyPassEnv MODRB_X MODRB_NO_SUCH_SRC', $false, 'an undefined source'),
+        @('RubyPassEnv ${MODRB_FAKE_ODD} MODRB_FAKE_SRC', $false, 'RubyPassEnv name as ${...}'),
+        @('RubyEnv ${MODRB_FAKE_ODD} v', $false, 'RubyEnv name as ${...}'),
         @('RubyPassEnv MODRB_X MODRB_FAKE_SRC', $true, 'the correct form'))
     $o = Invoke-Logged 'config' {
         $i = 0
         foreach ($c in $cases) {
             $i++
             $conf = "$tmp\case$i.conf"; $elog = "$tmp\case$i.log"
-            @("ServerRoot `"$(& $fwd (Split-Path (Split-Path $FxHttpd)))`"", 'ServerName localhost', 'Listen 127.0.0.1:8095',
-              "ErrorLog `"$(& $fwd $elog)`"", "LoadModule rb_module `"$(& $fwd "$Root\build\mod_rb.so")`"",
-              "Define MODRB_FAKE_SRC $fake", $c[0]) | Set-Content $conf
+            @(& $head $elog) + $c[0] | Set-Content $conf
             $out = @(& $FxHttpd -f $conf -t 2>&1 | ForEach-Object { "$_" })
             $code = $LASTEXITCODE
             $all = ($out + @(if (Test-Path $elog) { Get-Content $elog })) -join "`n"
@@ -328,15 +333,40 @@ $Steps['config'] = {
             $out
             if ($all.Contains($fake)) { $script:cfgBad += "case $i ($($c[2])) printed the value" }
             if ($c[1] -and ($code -ne 0 -or $all -notmatch 'Syntax OK')) { $script:cfgBad += "case $i ($($c[2])) did not pass" }
-            if (-not $c[1] -and ($code -eq 0 -or $all -notmatch 'RubyPassEnv\b.*:')) { $script:cfgBad += "case $i ($($c[2])) was not refused" }
+            if (-not $c[1] -and ($code -eq 0 -or $all -notmatch 'Ruby(Pass)?Env\b.*:')) { $script:cfgBad += "case $i ($($c[2])) was not refused" }
         }
+        # Finding 48: a name written as ${...} whose value looks like a
+        # variable name is set; the child's startup notice must not name it.
+        $conf = "$tmp\start.conf"; $elog = "$tmp\start.log"
+        @(& $head $elog) + @("PidFile `"$(& $fwd "$tmp\start.pid")`"", "RubyApp `"$(& $fwd "$Root\conf\app.rb")`"",
+            'RubyThreads 1', 'RubyPassEnv ${MODRB_FAKE_SRC} MODRB_FAKE_SRC') | Set-Content $conf
+        Start-Process $FxHttpd -ArgumentList '-f', $conf -WindowStyle Hidden | Out-Null
+        $limit = (Get-Date).AddSeconds(60); $log = ''
+        while ((Get-Date) -lt $limit) {
+            $log = if (Test-Path $elog) { (Read-Shared $elog) } else { '' }
+            if ($log -match 'worker thread|rb:error|AH00\d{3}.*(error|crit)') { break }
+            Start-Sleep -Milliseconds 300
+        }
+        Get-CimInstance Win32_Process -Filter "Name='httpd.exe'" | Where-Object { $_.CommandLine -match [regex]::Escape($conf) } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep 1
+        if (Test-Path $elog) { $log = Read-Shared $elog }
+        "== start (name as `${...}, a variable-like value)"
+        @($log -split "`n" | Where-Object { $_ -match 'environment set|rb:error' }) | ForEach-Object { $_.Replace($fake, '<VALUE>').Trim() }
+        if ($log.Contains($fake)) { $script:cfgBad += 'start: the value is in the error log' }
+        if ($log -notmatch 'mod_rb: environment set: 1 variable\b') { $script:cfgBad += 'start: no "environment set: 1 variable" notice' }
     }
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     $bad = @($script:cfgBad); $script:cfgBad = @()
     if ($bad) { @{ status = 'FAIL'; detail = $bad -join '; ' } }
-    else { @{ status = 'PASS'; detail = "$($cases.Count) RubyPassEnv configs under httpd -t: 4 refused and 1 passed, none printed the value" } }
+    else { @{ status = 'PASS'; detail = "$($cases.Count) RubyEnv/RubyPassEnv configs under httpd -t: 6 refused and 1 passed; a started instance logged a count; none printed the value" } }
 }
 $script:cfgBad = @()
+# A file httpd still holds open (its error log).
+function Read-Shared([string]$Path) {
+    $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+    try { (New-Object IO.StreamReader $fs).ReadToEnd() } finally { $fs.Close() }
+}
 
 $Steps['rows-win'] = {
     $r = Invoke-Rows 'rows-win' @()

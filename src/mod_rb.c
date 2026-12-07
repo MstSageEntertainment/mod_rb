@@ -239,8 +239,28 @@ static const char *modrb_set_threads(cmd_parms *cmd, void *dummy,
  * the whole process, so a per-vhost value could not be honoured.
  *
  * Values may be secrets. They are never logged and never put into an error
- * message; names and file:line are.
+ * message. Finding 48: nor are names, since httpd expands ${...} before
+ * mod_rb sees the line, so a name mistyped as ${SECRET} arrives as the
+ * value: errors give the directive and httpd's AH00526 the file and line,
+ * the startup notice gives a count, and a name must be a portable variable
+ * name ([A-Za-z_][A-Za-z0-9_]*), which refuses most values outright.
  */
+static int modrb_env_name_ok(const char *name) {
+    const char *c = name;
+
+    if (!apr_isalpha(*c) && *c != '_') {
+        return 0;
+    }
+
+    while (*++c != '\0') {
+        if (!apr_isalnum(*c) && *c != '_') {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 static int modrb_env_name_eq(const char *a, const char *b) {
 #ifdef _WIN32
     return strcasecmp(a, b) == 0; /* Path and PATH are one variable */
@@ -257,17 +277,19 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
     modrb_env_t *e;
     int i;
 
-    if (*name == '\0' || ap_strchr_c(name, '=') != NULL) {
+    if (!modrb_env_name_ok(name)) {
         return apr_psprintf(cmd->pool,
-                            "%s: the name must be non-empty and contain no '='",
+                            "%s: the name must be a letter or '_', then "
+                            "letters, digits and '_' (not ${...}: httpd would "
+                            "put a value there)",
                             what);
     }
 
     if (*value == '\0') {
         return apr_psprintf(cmd->pool,
-                            "%s %s: empty value (an environment variable "
+                            "%s: empty value (an environment variable "
                             "cannot be empty on Windows)",
-                            what, name);
+                            what);
     }
 
     if (cfg->env == NULL) {
@@ -278,9 +300,9 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
         const modrb_env_t *prev = &APR_ARRAY_IDX(cfg->env, i, modrb_env_t);
 
         if (modrb_env_name_eq(prev->name, name)) {
-            return apr_psprintf(
-                cmd->pool, "%s %s: already set by %s %s at %s:%d", what, name,
-                prev->directive, prev->name, prev->file, prev->line);
+            return apr_psprintf(cmd->pool,
+                                "%s: the name is already set by %s at %s:%d",
+                                what, prev->directive, prev->file, prev->line);
         }
     }
 
@@ -313,10 +335,9 @@ static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
     open = strstr(value, "${");
     if (open != NULL && ap_strchr_c(open + 2, '}') != NULL) {
         return apr_psprintf(cmd->pool,
-                            "RubyEnv %s: the value still contains ${...} "
+                            "RubyEnv: the value still contains ${...} "
                             "after expansion (an undefined Define or "
-                            "environment variable? httpd names it in AH00111)",
-                            name);
+                            "environment variable? httpd names it in AH00111)");
     }
 
     return modrb_env_add(cmd, name, value);
@@ -1274,12 +1295,13 @@ static int modrb_env_set(apr_pool_t *p, const char *name, const char *value) {
  * Apply RubyEnv/RubyPassEnv in the child, before the Ruby VM starts: before
  * ruby_sysinit (Ruby's init_env only fills HOME, USER, TMPDIR when missing),
  * ruby_options (RUBYOPT, RUBYLIB) and the app load (BUNDLE_GEMFILE,
- * RAILS_ENV). The parent process never runs child_init. Logs names only.
+ * RAILS_ENV). The parent process never runs child_init. Logs a count and
+ * file:line only (finding 48: a name may be a mistyped ${SECRET}).
  * Returns 0 if any variable could not be set.
  */
 static int modrb_env_apply(apr_pool_t *p, server_rec *s,
                            const modrb_srv_cfg_t *cfg) {
-    const char *names = NULL;
+    int set = 0;
     int ok = 1;
     int i;
 
@@ -1293,20 +1315,20 @@ static int modrb_env_apply(apr_pool_t *p, server_rec *s,
 
         if (rc != 0) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
-                         "mod_rb: %s %s (%s:%d) could not be set (error %d%s)",
-                         e->directive, e->name, e->file, e->line, rc,
+                         "mod_rb: %s at %s:%d could not be set (error %d%s)",
+                         e->directive, e->file, e->line, rc,
                          rc == EILSEQ ? ", not valid UTF-8" : "");
             ok = 0;
             continue;
         }
 
-        names = names == NULL ? e->name
-                              : apr_pstrcat(p, names, ", ", e->name, NULL);
+        set++;
     }
 
-    if (names != NULL) {
+    if (set > 0) {
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
-                     "mod_rb: environment set: %s", names);
+                     "mod_rb: environment set: %d variable%s", set,
+                     set == 1 ? "" : "s");
     }
 
     return ok;

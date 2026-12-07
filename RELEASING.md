@@ -77,7 +77,7 @@ It runs these steps, one at a time:
 | format | the sources match `.clang-format` |
 | boundary | the Ruby C API stays in `rb_vm.c` and `rb_rack.c` |
 | exports | the module exports `rb_module` only |
-| config | `httpd -t` on generated configs: a `RubyPassEnv` whose source is written as `${...}`, or is undefined, is refused without printing the value; the correct form passes |
+| config | `httpd -t` on generated configs: a `RubyPassEnv` source written as `${...}` or undefined, or a `RubyEnv`/`RubyPassEnv` name written as `${...}`, is refused without printing the value; the correct form passes; a started instance logs a count of variables, never a name |
 | rows-win | the test app's rows on Windows, plus the startup version line |
 | lint-win | the rows under `Rack::Lint` |
 | crash-win | crash counting on Windows |

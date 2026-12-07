@@ -100,10 +100,10 @@ RubyAppDir "C:/srv/myapp"
    ```
 
    and from the child (the first line only with `RubyEnv`/`RubyPassEnv`,
-   and it lists names, never values):
+   and it gives a count, never names or values):
 
    ```
-   mod_rb: environment set: RAILS_ENV, ...
+   mod_rb: environment set: 3 variables
    mod_rb: working directory set to C:/srv/myapp (RubyAppDir)
    mod_rb: large request bodies are spooled to ... (RubyTempDir)
    mod_rb: config.ru mode: C:/srv/myapp/config.ru; Gemfile: ...; working directory: ...

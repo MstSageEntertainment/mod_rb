@@ -285,6 +285,7 @@ typedef enum {
 /* req_queue.c: request records and the queue (Apache side) */
 void modrb_vm_set(modrb_vm_t *vm);
 apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why);
+modrb_refusal_t modrb_vm_refusal(void);
 modrb_refusal_t modrb_vm_unavailable(void);
 void modrb_refusal_note(server_rec *s, modrb_refusal_t why);
 void modrb_refusals_flush(server_rec *s, modrb_refusal_t why, const char *when);

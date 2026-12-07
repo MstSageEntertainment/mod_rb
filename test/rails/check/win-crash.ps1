@@ -13,9 +13,11 @@
 # documented limit). Counter directory (finding 41, -D RUNTIME_ALT): a
 # junction there refuses the start; a held lock delays it by about 10 s.
 # CRASH_LOAD -> 6 crashes counted, the 7th child "not loading ... aborted too
-# often", 503, no restart after it.
+# often", 503, no restart after it; then a 60 MiB upload with only 64 KiB
+# sent gets its 503 at once (finding 44: refused before the body is read).
 param([string[]]$Kinds = @('segv', 'abort', 'null', 'exit3'), [switch]$NoCounter, [switch]$NoLoad)
 $ErrorActionPreference = 'Continue'
+$env:PATH = "C:\opt\ruby\current\bin;$env:PATH" # early_refusal.rb
 . "$PSScriptRoot\fixture.ps1"
 $fails = 0
 function Write-Verdict([bool]$ok, [string]$text) {
@@ -124,6 +126,10 @@ if (-not $NoLoad) {
     $fatal = ([regex]::Matches($log, 'AH00427|AH00419')).Count
     $ok = $notload -and ($counted -ge 6) -and ($code -eq 503) -and ($n1 -eq $n2) -and ($fatal -eq 0) -and -not $p.HasExited
     Write-Verdict $ok "crash load: $n2 children crashed (AH00428), $counted counted, 'not loading' $notload, then no restart in 8 s ($n1 -> $n2), /rbtest/ $code, AH00427/AH00419 $fatal, parent alive $(-not $p.HasExited)"
+    # Finding 44: the app is failed now, so an upload gets its 503 before
+    # its body is read.
+    $o = ruby "$FxRoot\test\rails\check\early_refusal.rb" "$FxBase/rbtest/heavy/raw" "$FxRoot\build\spool" 2>&1
+    Write-Verdict ($LASTEXITCODE -eq 0) "early 503 on a failed app (finding 44): $o"
     Stop-Fixture
 }
 

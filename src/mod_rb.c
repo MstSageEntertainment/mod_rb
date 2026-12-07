@@ -2060,6 +2060,18 @@ static int modrb_handler(request_rec *r) {
         return DECLINED;
     }
 
+    /* Finding 44: a refusal already known gets its 503 before the body is
+     * read (and spooled): the client's upload is not waited for. Closing
+     * the connection tells httpd not to read it either (a 503 already
+     * does, ap_discard_request_body); a full queue shows only at the push
+     * below. */
+    why = modrb_vm_refusal();
+    if (why != MODRB_REFUSE_NONE) {
+        modrb_refusal_note(r->server, why);
+        r->connection->keepalive = AP_CONN_CLOSE;
+        return HTTP_SERVICE_UNAVAILABLE;
+    }
+
     req = modrb_req_create(r);
     if (req == NULL) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,

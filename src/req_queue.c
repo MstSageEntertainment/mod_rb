@@ -62,20 +62,7 @@ void modrb_vm_drain(modrb_vm_t *vm, int status) {
 apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why) {
     apr_status_t rv;
 
-    *why = MODRB_REFUSE_NONE;
-
-    /* First: a failed app's child may have no VM at all (finding 33). */
-    if (modrb_abort_failed()) {
-        *why = MODRB_REFUSE_FAILED;
-        return APR_EINVAL;
-    }
-
-    if (modrb_vm == NULL || !modrb_vm->app_loaded) {
-        *why = MODRB_REFUSE_NO_APP;
-        return APR_EINVAL;
-    }
-
-    *why = modrb_vm_unavailable();
+    *why = modrb_vm_refusal();
     if (*why != MODRB_REFUSE_NONE) {
         return APR_EINVAL;
     }
@@ -87,6 +74,23 @@ apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why) {
     }
 
     return rv;
+}
+
+/* Every refusal known before a request is queued: the app failed, no app
+ * loaded, or modrb_vm_unavailable. MODRB_REFUSE_NONE if it may be queued
+ * (a full queue shows only at the push). The handler asks this before it
+ * reads the body too (finding 44), and modrb_vm_submit asks again. */
+modrb_refusal_t modrb_vm_refusal(void) {
+    /* First: a failed app's child may have no VM at all (finding 33). */
+    if (modrb_abort_failed()) {
+        return MODRB_REFUSE_FAILED;
+    }
+
+    if (modrb_vm == NULL || !modrb_vm->app_loaded) {
+        return MODRB_REFUSE_NO_APP;
+    }
+
+    return modrb_vm_unavailable();
 }
 
 /* Stopping, or no worker alive right now: queued requests can't be served.

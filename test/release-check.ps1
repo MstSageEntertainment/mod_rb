@@ -409,9 +409,9 @@ $Steps['crash-win'] = {
     $o = Invoke-Logged 'crash-win' { pwsh -NoProfile -File "$Root\test\rails\check\win-crash.ps1" }
     $code = $LASTEXITCODE
     $p = @($o | Select-String '^PASS ').Count; $f = @($o | Select-String '^FAIL ')
-    $d = "$p PASS, $($f.Count) FAIL (segv, abort, null counted and restarted; exit3 stops the server, documented; counter directory: a junction refused, a held lock waited 10 s; crash load capped at 6)"
+    $d = "$p PASS, $($f.Count) FAIL (segv, abort, null counted and restarted; exit3 stops the server, documented; counter directory: a junction refused, a held lock waited 10 s; crash load capped at 6, then an early 503)"
     if ($f) { $d += "; $(($f | ForEach-Object { $_.Line.Substring(5, [Math]::Min(60, $_.Line.Length - 5)) }) -join '; ')" }
-    @{ status = $(if ($code -eq 0 -and $f.Count -eq 0 -and $p -ge 7) { 'PASS' } else { 'FAIL' }); detail = $d }
+    @{ status = $(if ($code -eq 0 -and $f.Count -eq 0 -and $p -ge 8) { 'PASS' } else { 'FAIL' }); detail = $d }
 }
 
 foreach ($mpm in 'event', 'prefork') {

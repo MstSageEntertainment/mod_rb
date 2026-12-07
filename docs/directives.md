@@ -338,7 +338,7 @@ was built against.
 
 | Status | When |
 |---|---|
-| 503 | No `RubyApp`, or the app failed to load; the request queue is full; `RubyTimeout` ran out while the request was queued; no worker thread is alive; httpd is stopping; the app aborted too often (`RubyAppAbort`) |
+| 503 | No `RubyApp`, or the app failed to load; the request queue is full; `RubyTimeout` ran out while the request was queued; no worker thread is alive; httpd is stopping; the app aborted too often (`RubyAppAbort`). Except for a full queue and a spent `RubyTimeout`, these are answered before the request body is read, and the connection is closed |
 | 500 | The app raised, timed out or returned an invalid response before its response started; its worker thread was killed; an `X-Sendfile` outside every root; a request body that couldn't be spooled |
 | 404 | An `X-Sendfile` file inside a root that doesn't exist |
 | 408, 413 | From httpd while mod_rb reads the body: mod_reqtimeout's limit or `LimitRequestBody` |

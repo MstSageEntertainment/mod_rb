@@ -202,6 +202,10 @@ if [ $CRASH -eq 1 ] && [ ${#ONLY[@]} -eq 0 ]; then
   [ $alive = yes ] && [ "$counted" -ge 6 ] && [ "$failed" -ge 1 ] && [ "$notload" -ge 1 ] || v=FAIL
   [ "$code" = 503 ] && [ "$n1" = "$n2" ] && [ "$fatal" -eq 0 ] || v=FAIL
   verdict $v "crash load ($MPM): $n children died (AH00052), $counted counted, failed line $failed, 'not loading' $notload, then no more deaths in 4 s ($n1 -> $n2), /rbtest/ $code, parent alive $alive, fatal lines $fatal"
+  # Finding 44: the app is failed now, so an upload gets its 503 before its
+  # body is read (60 MiB announced, 64 KiB sent).
+  o=$(ruby "$SRC/test/rails/check/early_refusal.rb" "$BASE/rbtest/heavy/raw" "$MRB_RUN/spool") && v=PASS || v=FAIL
+  verdict $v "early 503 on a failed app ($MPM, finding 44): $o"
   stop >/dev/null
 
   # Planned exits aren't crashes (item 9): MaxConnectionsPerChild 5, and under

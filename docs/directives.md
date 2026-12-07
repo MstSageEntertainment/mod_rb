@@ -170,7 +170,10 @@ failure to set it up stops httpd's start:
 
 - **Unix:** anonymous shared memory created by the parent.
 - **Windows:** a file under `<DefaultRuntimeDir>\mod_rb`, with an access list
-  for the server's account and administrators only.
+  for the server's account and administrators only. That directory must be a
+  real directory, not a junction or link, owned by the server's account or
+  Administrators; otherwise the start is refused. A child waits at most 10 s
+  for the counter's lock, then starts with the count reset and logs it.
 
 Any value other than `restart` or `ignore` (case-insensitive) is a config
 error.

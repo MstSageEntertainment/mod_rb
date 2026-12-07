@@ -25,7 +25,9 @@
  * - mpm_winnt: the child is a new process, not a fork, and mod_rb's restart
  *   (ap_signal_parent) advances the generation like an admin's
  *   (mpm_winnt.c:874), so the count is a file in <DefaultRuntimeDir>/mod_rb
- *   (explicit protected DACL: this account and Administrators), keyed by
+ *   (explicit protected DACL: this account and Administrators; finding 41:
+ *   refused if it is a junction or link, or another account owns it; the
+ *   lock is waited for 10 s at most), keyed by
  *   the parent's pid, its creation time and the generation, plus a marker
  *   that tells the next generation the restart was mod_rb's. Updates take
  *   a lock file and replace the data file by rename.
@@ -54,7 +56,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <aclapi.h> /* SetNamedSecurityInfoW */
+#include <aclapi.h> /* GetSecurityInfo, SetSecurityInfo */
+#include <sddl.h>   /* ConvertSidToStringSidA */
 #include <signal.h> /* signal: the crash guard */
 #else
 #include <signal.h> /* kill */
@@ -529,68 +532,144 @@ static void modrb_abort_paths(apr_pool_t *p, server_rec *s) {
 }
 
 /* Only this process's account and Administrators, full control, inherited
- * by the files inside, nothing inherited from above. */
-static DWORD modrb_abort_dir_acl(const char *dir, apr_pool_t *p) {
-    HANDLE tok = NULL;
-    DWORD len = 0;
-    TOKEN_USER *tu;
-    BYTE admins[SECURITY_MAX_SID_SIZE];
-    DWORD asz = sizeof(admins);
-    DWORD aclsize;
-    ACL *acl;
-    int wlen;
-    wchar_t *wdir;
-    DWORD rc;
-
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-        return GetLastError();
-    }
-
-    GetTokenInformation(tok, TokenUser, NULL, 0, &len);
-    tu = apr_palloc(p, len);
-    if (!GetTokenInformation(tok, TokenUser, tu, len, &len)) {
-        rc = GetLastError();
-        CloseHandle(tok);
-        return rc;
-    }
-    CloseHandle(tok);
-
-    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &asz)) {
-        return GetLastError();
-    }
-
-    aclsize = sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
-              GetLengthSid(tu->User.Sid) + GetLengthSid(admins);
-    acl = apr_pcalloc(p, aclsize);
+ * by the files inside, nothing inherited from above. Set through h, the
+ * directory itself (never what a link points to). */
+static DWORD modrb_abort_dir_acl(HANDLE h, PSID user, PSID admins,
+                                 apr_pool_t *p) {
+    DWORD aclsize = sizeof(ACL) +
+                    2 * (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
+                    GetLengthSid(user) + GetLengthSid(admins);
+    ACL *acl = apr_pcalloc(p, aclsize);
 
     if (!InitializeAcl(acl, aclsize, ACL_REVISION) ||
         !AddAccessAllowedAceEx(acl, ACL_REVISION,
                                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-                               FILE_ALL_ACCESS, tu->User.Sid) ||
+                               FILE_ALL_ACCESS, user) ||
         !AddAccessAllowedAceEx(acl, ACL_REVISION,
                                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
                                FILE_ALL_ACCESS, admins)) {
         return GetLastError();
     }
 
+    return SetSecurityInfo(h, SE_FILE_OBJECT,
+                           DACL_SECURITY_INFORMATION |
+                               PROTECTED_DACL_SECURITY_INFORMATION,
+                           NULL, NULL, acl, NULL);
+}
+
+/*
+ * Finding 41: the directory must be a real directory (not a junction or a
+ * symbolic link, whose target would get the counter's files) owned by this
+ * account or Administrators (an owner may always rewrite the access list,
+ * so another account's directory could be changed back after ours is set).
+ * One handle on the directory entry itself (FILE_FLAG_OPEN_REPARSE_POINT)
+ * for the checks and the access list. Logs and returns non-zero on a
+ * refusal.
+ */
+static int modrb_abort_dir_take(const char *dir, apr_pool_t *p, server_rec *s) {
+    HANDLE tok = NULL;
+    DWORD len = 0;
+    TOKEN_USER *tu;
+    BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD asz = sizeof(admins);
+    BY_HANDLE_FILE_INFORMATION fi;
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    int wlen;
+    wchar_t *wdir;
+    HANDLE h;
+    DWORD rc = ERROR_SUCCESS;
+    const char *what = NULL;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        rc = GetLastError();
+        goto failed;
+    }
+    GetTokenInformation(tok, TokenUser, NULL, 0, &len);
+    tu = apr_palloc(p, len);
+    if (!GetTokenInformation(tok, TokenUser, tu, len, &len)) {
+        rc = GetLastError();
+        CloseHandle(tok);
+        goto failed;
+    }
+    CloseHandle(tok);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &asz)) {
+        rc = GetLastError();
+        goto failed;
+    }
+
     wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, NULL, 0);
     if (wlen == 0) {
-        return ERROR_NO_UNICODE_TRANSLATION;
+        rc = ERROR_NO_UNICODE_TRANSLATION;
+        goto failed;
     }
     wdir = apr_palloc(p, wlen * sizeof(wchar_t));
     MultiByteToWideChar(CP_UTF8, 0, dir, -1, wdir, wlen);
 
-    return SetNamedSecurityInfoW(wdir, SE_FILE_OBJECT,
-                                 DACL_SECURITY_INFORMATION |
-                                     PROTECTED_DACL_SECURITY_INFORMATION,
-                                 NULL, NULL, acl, NULL);
+    h = CreateFileW(wdir, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        rc = GetLastError();
+        goto failed;
+    }
+
+    if (!GetFileInformationByHandle(h, &fi)) {
+        rc = GetLastError();
+    } else if (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        what = "is a junction or link";
+    } else if (!(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        what = "is not a directory";
+    } else if ((rc = GetSecurityInfo(h, SE_FILE_OBJECT,
+                                     OWNER_SECURITY_INFORMATION, &owner, NULL,
+                                     NULL, NULL, &sd)) != ERROR_SUCCESS) {
+        /* rc is set */
+    } else if (!EqualSid(owner, tu->User.Sid) && !EqualSid(owner, admins)) {
+        char *sid = NULL;
+
+        what = apr_pstrcat(
+            p, "is owned by another account (",
+            ConvertSidToStringSidA(owner, &sid) ? sid : "unknown", ")", NULL);
+        if (sid != NULL) {
+            LocalFree(sid);
+        }
+    } else {
+        /* Set on every start: whatever the runtime directory would pass down
+         * (Authenticated Users Modify, say) must not reach the counter. */
+        rc = modrb_abort_dir_acl(h, tu->User.Sid, admins, p);
+    }
+    if (sd != NULL) {
+        LocalFree(sd);
+    }
+    CloseHandle(h);
+
+    if (what != NULL) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
+                     "mod_rb: %s %s; refusing it for the app abort counter "
+                     "(one runtime directory per instance, not writable by "
+                     "other accounts)",
+                     dir, what);
+        return 1;
+    }
+    if (rc == ERROR_SUCCESS) {
+        return 0;
+    }
+
+failed:
+    ap_log_error(APLOG_MARK, APLOG_CRIT, APR_FROM_OS_ERROR(rc), s,
+                 "mod_rb: could not check or set the access list of %s (this "
+                 "account and Administrators only) for the app abort "
+                 "counter",
+                 dir);
+    return 1;
 }
 
 int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
                             server_rec *s) {
     const char *dir = modrb_abort_dir(ptemp);
     apr_status_t rv = apr_dir_make(dir, APR_FPROT_OS_DEFAULT, ptemp);
-    DWORD rc;
 
     if (rv != APR_SUCCESS && !APR_STATUS_IS_EEXIST(rv)) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s,
@@ -599,15 +678,7 @@ int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
         return HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    /* Set on every start: whatever the runtime directory would pass down
-     * (Authenticated Users Modify, say) must not reach the counter. */
-    rc = modrb_abort_dir_acl(dir, ptemp);
-    if (rc != ERROR_SUCCESS) {
-        ap_log_error(APLOG_MARK, APLOG_CRIT, APR_FROM_OS_ERROR(rc), s,
-                     "mod_rb: could not set the access list of %s (this "
-                     "account and Administrators only) for the app abort "
-                     "counter",
-                     dir);
+    if (modrb_abort_dir_take(dir, ptemp, s) != 0) {
         return HTTP_INTERNAL_SERVER_ERROR;
     }
 
@@ -653,16 +724,21 @@ static void modrb_rec_fresh(modrb_abort_rec_t *r, const modrb_abort_key_t *k) {
     r->marker = -1;
 }
 
-/* Under the lock. 1: a valid record; 0: none (no file); -1: damaged. */
-static int modrb_rec_read(modrb_abort_rec_t *r, apr_pool_t *p) {
+/* Under the lock. 1: a valid record; 0: none (no file); -1: damaged; -2:
+ * it could not be opened (*orv says why, if orv isn't NULL). */
+static int modrb_rec_read(modrb_abort_rec_t *r, apr_pool_t *p,
+                          apr_status_t *orv) {
     apr_file_t *f;
     apr_size_t got = 0;
     apr_status_t rv =
         apr_file_open(&f, modrb_abort_data, APR_FOPEN_READ | APR_FOPEN_BINARY,
                       APR_FPROT_OS_DEFAULT, p);
 
+    if (orv != NULL) {
+        *orv = rv;
+    }
     if (rv != APR_SUCCESS) {
-        return APR_STATUS_IS_ENOENT(rv) ? 0 : -1;
+        return APR_STATUS_IS_ENOENT(rv) ? 0 : -2;
     }
 
     memset(r, 0, sizeof(*r));
@@ -719,17 +795,31 @@ static apr_status_t modrb_rec_write(modrb_abort_rec_t *r, apr_pool_t *p) {
     return rv;
 }
 
+/* Finding 41: never wait forever (a lock held by another process would hang
+ * child_init): LockFileEx with LOCKFILE_FAIL_IMMEDIATELY (APR's NONBLOCK),
+ * retried every 50 ms up to MODRB_LOCK_WAIT_MS. The callers log a failure
+ * and go on without the count. */
+#define MODRB_LOCK_WAIT_MS 10000
+
 static apr_status_t modrb_lock(apr_file_t **lf, apr_pool_t *p) {
     apr_status_t rv =
         apr_file_open(lf, modrb_abort_lockf,
                       APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_CREATE,
                       APR_FPROT_OS_DEFAULT, p);
+    int waited;
 
     if (rv != APR_SUCCESS) {
         return rv;
     }
 
-    rv = apr_file_lock(*lf, APR_FLOCK_EXCLUSIVE);
+    for (waited = 0;; waited += 50) {
+        rv = apr_file_lock(*lf, APR_FLOCK_EXCLUSIVE | APR_FLOCK_NONBLOCK);
+        if (rv == APR_SUCCESS || !APR_STATUS_IS_EAGAIN(rv) ||
+            waited >= MODRB_LOCK_WAIT_MS) {
+            break;
+        }
+        apr_sleep(apr_time_from_msec(50));
+    }
     if (rv != APR_SUCCESS) {
         apr_file_close(*lf);
     }
@@ -816,8 +906,9 @@ static apr_status_t modrb_abort_clean(void *data) {
     apr_pool_create_unmanaged_ex(&p, NULL, NULL);
 
     if (modrb_lock(&lf, p) == APR_SUCCESS) {
-        if (modrb_rec_read(&r, p) > 0 && r.cpid == GetCurrentProcessId() &&
-            r.cctime == modrb_my_ctime && !r.clean) {
+        if (modrb_rec_read(&r, p, NULL) > 0 &&
+            r.cpid == GetCurrentProcessId() && r.cctime == modrb_my_ctime &&
+            !r.clean) {
             r.clean = 1;
             rv = modrb_rec_write(&r, p);
             if (rv != APR_SUCCESS) {
@@ -865,10 +956,15 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
         return 0;
     }
 
-    got = modrb_rec_read(&r, p);
+    got = modrb_rec_read(&r, p, &rv);
 
     if (got <= 0) {
-        if (got < 0) {
+        if (got == -2) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, rv, s,
+                         "mod_rb: %s could not be read; the app abort count "
+                         "starts again",
+                         modrb_abort_data);
+        } else if (got < 0) {
             ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
                          "mod_rb: %s is damaged; the app abort count starts "
                          "again",
@@ -965,7 +1061,7 @@ int modrb_abort_record(server_rec *s, int *n) {
         return 0;
     }
 
-    if (modrb_rec_read(&r, p) <= 0) {
+    if (modrb_rec_read(&r, p, NULL) <= 0) {
         modrb_rec_fresh(&r, &modrb_key);
     } else if (!modrb_key_same_parent(&r, &modrb_key) ||
                r.gen != modrb_key.gen) {
@@ -1033,7 +1129,7 @@ void modrb_crash_guard_thread(void) {
     signal(SIGILL, modrb_crash_exit);
     signal(SIGFPE, modrb_crash_exit);
 }
-#endif                                /* _WIN32 */
+#endif /* _WIN32 */
 
 #ifndef _WIN32
 /* Unix MPMs already restart a child that dies of a signal. */

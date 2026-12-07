@@ -5,14 +5,16 @@
 # fixture per kind (-D CRASH: heavy/crash/:kind), then a crash while the app
 # loads (-D CRASH_LOAD). Prints PASS/FAIL lines; exits 1 on any FAIL.
 #
-#   pwsh -File test\rails\check\win-crash.ps1 [-Kinds segv,abort,null,exit3] [-NoLoad]
+#   pwsh -File test\rails\check\win-crash.ps1 [-Kinds segv,abort,null,exit3] [-NoCounter] [-NoLoad]
 #
 # Expected: segv, abort, null -> AH00428 (status 7, Restarting), a new child
 # whose counter line says "(1 in the last 600 s)", /rbtest/ 200. exit3 ->
 # AH00427 (Aborting): exit!(2|3|15) stops the server, mpm_winnt's verdict (a
-# documented limit). CRASH_LOAD -> 6 crashes counted, the 7th child "not
-# loading ... aborted too often", 503, no restart after it.
-param([string[]]$Kinds = @('segv', 'abort', 'null', 'exit3'), [switch]$NoLoad)
+# documented limit). Counter directory (finding 41, -D RUNTIME_ALT): a
+# junction there refuses the start; a held lock delays it by about 10 s.
+# CRASH_LOAD -> 6 crashes counted, the 7th child "not loading ... aborted too
+# often", 503, no restart after it.
+param([string[]]$Kinds = @('segv', 'abort', 'null', 'exit3'), [switch]$NoCounter, [switch]$NoLoad)
 $ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\fixture.ps1"
 $fails = 0
@@ -49,6 +51,58 @@ foreach ($k in $Kinds) {
     $ok = ($verdict -match 'AH00428') -and $counted -and ($after -eq 200) -and -not $p.HasExited
     Write-Verdict $ok "crash ${k}: response $code, $(if ($verdict) { $verdict.Substring(0, 8) } else { 'no AH00428' }), counted $counted, [BUG] lines $bug, /rbtest/ $after, parent alive $(-not $p.HasExited)"
     Stop-Fixture
+}
+
+if (-not $NoCounter) {
+    # Finding 41: the counter directory (<runtime>\mod_rb) is refused at the
+    # start when it is a junction or link, and a held lock delays a child's
+    # start by about 10 s, never forever. Both under build\rt-alt
+    # (-D RUNTIME_ALT), never the fixture's own counter.
+    $alt = "$FxRoot\build\rt-alt"; $target = "$FxRoot\build\rt-alt-target"
+    $cdir = "$alt\mod_rb"
+    New-Item -ItemType Directory -Force $alt | Out-Null
+    function Clear-CounterDir {
+        $i = Get-Item -Force $cdir -ErrorAction SilentlyContinue
+        if (-not $i) { return }
+        # A junction: remove the link only, never what it points to.
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($cdir) }
+        else { Remove-Item -Recurse -Force $cdir }
+    }
+
+    Clear-CounterDir
+    if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+    New-Item -ItemType Directory $target | Out-Null
+    New-Item -ItemType Junction -Path $cdir -Target $target | Out-Null
+    $off = Get-FixtureLogSize
+    $p = Start-Fixture -Defines RUNTIME_ALT -Wait 30
+    $started = [bool]$p
+    Stop-Fixture
+    $log = Read-FixtureLog $off
+    $refused = $log -match 'rt-alt.mod_rb is a junction or link; refusing'
+    $written = @(Get-ChildItem -Force $target).Count
+    Write-Verdict ((-not $started) -and $refused -and $written -eq 0) "counter junction: started $started, refused $refused, files written through it $written"
+    Clear-CounterDir
+
+    # A priming start creates the directory and its lock file.
+    $p = Start-Fixture -Defines RUNTIME_ALT
+    Stop-Fixture
+    $lockf = Get-ChildItem "$cdir\aborts-*.lock" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $p -or -not $lockf) {
+        Write-Verdict $false "counter lock: the priming start failed (started $([bool]$p), lock file $([bool]$lockf))"
+    } else {
+        $fs = [IO.File]::Open($lockf.FullName, 'Open', 'ReadWrite', 'ReadWrite')
+        try {
+            $fs.Lock(0, 1)
+            $off = Get-FixtureLogSize
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Fixture -Defines RUNTIME_ALT -Wait 45
+            $secs = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        } finally { $fs.Unlock(0, 1); $fs.Close() }
+        $code = if ($p) { Get-FixtureStatus '/rbtest/' 60 } else { 0 }
+        Stop-Fixture
+        $lockline = (Read-FixtureLog $off) -match 'could not lock \S*aborts-[0-9a-f]+\.lock'
+        Write-Verdict ([bool]$p -and $lockline -and $secs -ge 9 -and $code -eq 200) "counter lock held: started $([bool]$p) after $secs s, lock line $lockline, /rbtest/ $code"
+    }
 }
 
 if (-not $NoLoad) {

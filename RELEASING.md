@@ -80,7 +80,7 @@ It runs these steps, one at a time:
 | config | `httpd -t` on generated configs: a `RubyPassEnv` source written as `${...}` or undefined, or a `RubyEnv`/`RubyPassEnv` name written as `${...}`, is refused without printing the value; the correct form passes; a started instance logs a count of variables, never a name |
 | rows-win | the test app's rows on Windows, plus the startup version line |
 | lint-win | the rows under `Rack::Lint` |
-| crash-win | crash counting on Windows |
+| crash-win | crash counting on Windows; the counter directory refused as a junction, and a held lock waited for 10 s at most |
 | linux-event, linux-prefork | the rows on Linux under both MPMs |
 
 Then it prints a `sudo` command for `test/rails/check/linux-root.sh`: the

@@ -22,10 +22,10 @@
 #define MODRB_VERSION_H
 
 #define MODRB_VERSION_MAJOR 0
-#define MODRB_VERSION_MINOR 13
+#define MODRB_VERSION_MINOR 14
 #define MODRB_VERSION_PATCH 0
 /* "-dev" on trunk and branches between releases, "" only on a tag. */
-#define MODRB_VERSION_SUFFIX ""
+#define MODRB_VERSION_SUFFIX "-dev"
 
 #define MODRB_STR_(x) #x
 #define MODRB_STR(x) MODRB_STR_(x)

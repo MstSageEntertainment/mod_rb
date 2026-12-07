@@ -599,18 +599,34 @@ static const char *modrb_set_output_level(cmd_parms *cmd, void *dummy,
 static const char *modrb_final_path_handle(apr_pool_t *p, HANDLE h) {
     DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
     DWORD n = GetFinalPathNameByHandleW(h, NULL, 0, flags);
-    wchar_t *w;
+    DWORD r = 0;
+    wchar_t *w = NULL;
     char *out;
     int len;
+    int tries;
 
-    if (n == 0) {
+    /*
+     * Finding 42: the call succeeds only if it returns a length below the
+     * buffer's size. If the path grew in between (a rename), it returns the
+     * size it needs and writes nothing. One retry with that size; after
+     * that, unknown (the caller refuses the file).
+     */
+    for (tries = 0; tries < 2 && n != 0; tries++) {
+        w = apr_palloc(p, ((apr_size_t)n + 1) * sizeof(wchar_t));
+        r = GetFinalPathNameByHandleW(h, w, n + 1, flags);
+        if (r != 0 && r <= n) {
+            break;
+        }
+
+        n = r; /* the size needed, or 0 on an error */
+        r = 0;
+    }
+
+    if (r == 0) {
         return NULL;
     }
 
-    w = apr_palloc(p, ((apr_size_t)n + 1) * sizeof(wchar_t));
-    if (GetFinalPathNameByHandleW(h, w, n + 1, flags) == 0) {
-        return NULL;
-    }
+    w[r] = L'\0';
 
     len = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
     if (len <= 0) {

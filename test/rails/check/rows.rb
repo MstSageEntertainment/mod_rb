@@ -7,7 +7,7 @@
 # each with its expected result. Plain Ruby, no gems, HTTP/1.1 (Net::HTTP).
 #
 #   ruby check/rows.rb BASE [--server mod_rb|puma] [--heavy] [--only REGEX]
-#                           [--timeout SECS] [--idle SECS]
+#                           [--timeout SECS] [--idle SECS] [--fixtures DIR]
 #                           [--error-log FILE [--output errorlog|inherit]
 #                            [--output-abort]]
 #
@@ -45,6 +45,10 @@ OptionParser.new do |o|
   # The same app mounted with no RubySendfileRoot (the mod_rb fixture's
   # /norootrb), for the X-Sendfile-without-roots row; INFO without it.
   o.on("--noroot URL") { |v| opts[:noroot] = v }
+  # The server's own tmp/fixtures, when it runs on this machine from another
+  # checkout (a live instance): the deleted-file row checks it and the 1 GB
+  # row makes its fixture there. Default: this checkout's.
+  o.on("--fixtures DIR") { |v| opts[:fixtures] = v }
   # Finding 29: the server's error log, when it runs on this machine, for the
   # rows that look for the app's stdout and stderr there (INFO without it);
   # --output is the config's RubyStdout/RubyStderr; --output-abort adds the
@@ -62,8 +66,13 @@ SPOOL = opts[:spool]
 NOROOT = opts[:noroot] && URI(opts[:noroot].chomp("/"))
 ERRLOG = opts[:error_log]
 OUTPUT = opts.fetch(:output, "errorlog")
-# The app's tmp/fixtures, when the server runs from this checkout.
-FIXTURES = File.expand_path("../tmp/fixtures", __dir__)
+# The app's tmp/fixtures: --fixtures, else this checkout's (rows that use it
+# are skipped when that doesn't exist). A given directory must exist.
+FIXTURES = File.expand_path(opts[:fixtures] || "../tmp/fixtures",
+                            opts[:fixtures] ? Dir.pwd : __dir__)
+if opts[:fixtures] && !File.directory?(FIXTURES)
+  abort "rows.rb: --fixtures #{FIXTURES}: not a directory"
+end
 
 # The app's fixture content (Fixtures::LINE repeated).
 LINE = (("0123456789abcdef" * 4)[0, 63] + "\n").b

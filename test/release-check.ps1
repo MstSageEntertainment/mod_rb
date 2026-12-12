@@ -21,7 +21,8 @@
 # Rules: reads and runs only; no install, no service, no svn update. Ports
 # 8095 (Windows) and 8123 (WSL) only; never 80, 8100 or 8101. Takes the
 # machine-wide timing lock (C:\var\lock\timing.lock) for each step, and keeps
-# out of the soak's daily window (12:20-12:45 up to 2026-12-11).
+# out of the daily run's window (12:20-12:45 up to 2026-12-14: the soak, then
+# the 3 clean days).
 [CmdletBinding()]
 param(
     [string[]]$Only = @(),
@@ -128,7 +129,7 @@ if ($RootResult) {
 }
 
 # --- guards ------------------------------------------------------------------
-$SoakLastDay = [datetime]'2026-12-11'
+$SoakLastDay = [datetime]'2026-12-14'
 function Wait-Soak([int]$Secs) {
     while ($true) {
         $t = Get-Date; $hit = $null

@@ -37,6 +37,7 @@ Rails.application.routes.draw do
     get "raise", action: :raise_action                        # finite 500 (error page)
     get "raise_in_body"                                       # stream, raises after its first chunk
     get "kill"                                                # Thread.current.kill in the action
+    get "gc"                                                  # GC.start (finding 51)
     get "swallow"                                             # rescues Timeout::Error and answers
     get "huge_data/:mb", action: :huge_data                   # finite (send_data), up to 1 GB
     get "huge_file/:mb", action: :huge_file                   # finite (send_file), up to 1 GB

@@ -127,6 +127,14 @@ class HeavyController < ApplicationController
     render plain: "not reached\n"
   end
 
+  # Finding 51: a full, immediate GC, so a handle count before and after it shows
+  # what only GC releases (a dead Thread's interrupt event). The counts prove it ran.
+  def gc
+    before = GC.count
+    GC.start(full_mark: true, immediate_sweep: true)
+    render plain: "gc #{before} -> #{GC.count}\n"
+  end
+
   # Rescues the timeout (mod_rb's ModRb::Timeout < Timeout::Error) and answers.
   def swallow
     begin

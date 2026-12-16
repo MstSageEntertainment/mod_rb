@@ -109,7 +109,7 @@ if (-not $NoCounter) {
 
 if (-not $NoLoad) {
     $off = Get-FixtureLogSize
-    $p = Start-Process -FilePath $FxHttpd -ArgumentList @('-f', $FxConf, '-D', 'CRASH_LOAD') -WindowStyle Hidden -PassThru
+    $p = Start-Process -FilePath $FxHttpd -ArgumentList (@($FxArgs) + @('-D', 'CRASH_LOAD')) -WindowStyle Hidden -PassThru
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt 300) {
         if ((Read-FixtureLog $off) -match 'AH00427|AH00419|aborted too often' -or $p.HasExited) { break }

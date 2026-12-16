@@ -8,7 +8,7 @@
 # with a root parent needs sudo, so it prints that command; feed its output
 # back with -RootResult.
 #
-#   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR]
+#   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR] [-Fns DIR]
 #   pwsh -File test\release-check.ps1 -RootResult C:\var\log\mod_rb-release\<run>\linux-root.txt
 #
 # Steps: preflight build format boundary exports config rows-win lint-win crash-win
@@ -31,13 +31,14 @@ param(
     [switch]$AllowDirty,
     [switch]$Tag,
     [string]$Out,
-    [string]$RootResult
+    [string]$RootResult,
+    # The folder holding vsdev.ps1 (the MSVC environment for the build step).
+    [string]$Fns = $env:MODRB_FNS
 )
 $ErrorActionPreference = 'Continue'
 $PSNativeCommandUseErrorActionPreference = $false
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
 $WslRoot = '/mnt/' + $Root.Substring(0, 1).ToLower() + ($Root.Substring(2) -replace '\\', '/')
-$Fns = 'C:\Users\example\.local\share\example\powershell\fns'
 $env:PATH = "C:\opt\ruby\current\bin;$env:PATH"
 . "$Root\test\rails\check\fixture.ps1"
 
@@ -428,6 +429,12 @@ foreach ($mpm in 'event', 'prefork') {
 }
 
 # --- run ---------------------------------------------------------------------
+# Every step after preflight needs the MSVC environment, and preflight checks
+# its version, so a missing vsdev.ps1 stops the run before any step.
+if (-not $Fns -or -not (Test-Path -LiteralPath (Join-Path $Fns 'vsdev.ps1'))) {
+    Write-Host "no vsdev.ps1: pass -Fns DIR or set MODRB_FNS to the folder that holds it (now: '$Fns')"
+    exit 1
+}
 . "$Fns\vsdev.ps1"; vsdev *> $null
 $script:Rev = (svnversion $Root).Trim()
 $script:Started = Get-Date -Format 'yyyy-MM-dd HH:mm'

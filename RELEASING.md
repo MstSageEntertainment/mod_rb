@@ -65,8 +65,12 @@ The `0.y.0` tags are copied from trunk.
 `test/release-check.ps1` is the gate for every tag:
 
 ```powershell
-pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR]
+pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR] [-Fns DIR]
 ```
+
+`-Fns` names the folder that holds `vsdev.ps1`, the script that sets up the
+MSVC environment; without it, the `MODRB_FNS` environment variable is used.
+If neither leads to a `vsdev.ps1`, the check stops before its first step.
 
 It runs these steps, one at a time:
 

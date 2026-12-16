@@ -18,5 +18,5 @@ ruby "$B\bench.rb" win @benchArgs 2>&1
 "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) re-syncing the WSL app copy"
 wsl.exe -d archlinux -- bash "$W/prep-linux.sh" 2>&1 | Select-Object -First 3
 "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) WSL run"
-wsl.exe -d archlinux -- /home/example/.local/share/mise/installs/ruby/4.0.9/bin/ruby "$W/bench.rb" linux @benchArgs 2>&1
+wsl.exe -d archlinux -- bash "$W/run-linux.sh" @benchArgs 2>&1
 "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) both runs done"

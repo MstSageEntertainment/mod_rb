@@ -10,6 +10,11 @@ $FxLog = "$FxRoot\build\mod_rb-railstest.log"
 $FxPid = "$FxRoot\build\httpd-railstest.pid"
 $FxHttpd = 'C:\opt\httpd\current\bin\httpd.exe'
 $FxBase = 'http://127.0.0.1:8095'
+# httpd's arguments for the fixture, before any -D. The conf's paths come from
+# MODRB_SRC (-C runs before the config is read). Start-Process joins its
+# arguments with spaces, so the quotes keep the Define one argument;
+# mpm_winnt's child gets the parent's argv.
+$FxArgs = @('-C', "`"Define MODRB_SRC $($FxRoot -replace '\\', '/')`"", '-f', $FxConf)
 
 function Get-FixtureLogSize {
     $i = Get-Item $FxLog -ErrorAction SilentlyContinue
@@ -42,7 +47,7 @@ function Start-Fixture([string[]]$Defines = @(), [int]$Wait = 60) {
     foreach ($d in "$FxRoot\build\spool", "$FxRoot\test\rails\tmp\fixtures", "$FxRoot\test\rails\tmp\narrow") {
         New-Item -ItemType Directory -Force $d | Out-Null
     }
-    $a = @('-f', $FxConf); foreach ($d in $Defines) { $a += @('-D', $d) }
+    $a = @($FxArgs); foreach ($d in $Defines) { $a += @('-D', $d) }
     $off = Get-FixtureLogSize
     $p = Start-Process -FilePath $FxHttpd -ArgumentList $a -WindowStyle Hidden -PassThru
     $sw = [Diagnostics.Stopwatch]::StartNew()

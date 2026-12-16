@@ -45,7 +45,7 @@ if ($Server -eq 'mod_rb') {
         Stop-Process -Id $old -Force -ErrorAction SilentlyContinue; Start-Sleep 1
     }
     $null = New-Item -ItemType Directory -Force $spool
-    $httpdArgs = @('-D', 'LONG_TIMEOUT') + $(if ($Installed) { @('-D', 'INSTALLED') } else { @() }) + @('-f', (Join-Path $repo 'conf\mod_rb-railstest.conf'))
+    $httpdArgs = @('-C', "`"Define MODRB_SRC $($repo -replace '\\', '/')`"", '-D', 'LONG_TIMEOUT') + $(if ($Installed) { @('-D', 'INSTALLED') } else { @() }) + @('-f', (Join-Path $repo 'conf\mod_rb-railstest.conf'))
     $null = Start-Process C:\opt\httpd\current\bin\httpd.exe -ArgumentList $httpdArgs -WindowStyle Hidden -PassThru
     $base = 'http://127.0.0.1:8095/rbtest'
     Wait-Up "$base/"

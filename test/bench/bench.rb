@@ -27,6 +27,7 @@ abort "usage: ruby bench.rb win|linux [options]" unless %w[win linux].include?(P
 WIN = PLAT == "win"
 HERE = File.expand_path(__dir__)
 CONF_DIR = File.expand_path("../../conf", HERE)
+REPO = File.expand_path("../..", HERE)
 
 opt = { setups: nil, routes: %w[rack hello json view mb1 upload slow], conc: [1, 3, 12, 48],
         rounds: 3, warm: 10, run: 60, setup_warm: 30, tag: "full", load_wait: 3600 }
@@ -50,8 +51,9 @@ if WIN
   HTTPD = "C:/opt/httpd/current/bin/httpd.exe"
   OHA = "C:/opt/oha/1.17.0/oha.exe"
   RUBY = "C:/opt/ruby/4.0.9/bin/ruby.exe"
-  APP = "C:/Users/example/Projects/mod_rb/test/rails"
-  MODRB = "C:/Users/example/Projects/mod_rb/build/mod_rb.so"
+  APP = "#{REPO}/test/rails"
+  MODRB = "#{REPO}/build/mod_rb.so"
+  SPOOL = "#{REPO}/build/spool"
   ROOT = "C:/var/log/mod_rb-bench"
   SHARED = ROOT
   PWSH = "pwsh"
@@ -59,11 +61,13 @@ if WIN
   APP_ENV = {}
 else
   H = ENV.fetch("HOME")
-  HTTPD = "#{H}/opt/httpd-2.4.69/bin/httpd"
+  HTTPD_ROOT = "#{H}/opt/httpd-2.4.69"
+  HTTPD = "#{HTTPD_ROOT}/bin/httpd"
   OHA = "#{H}/opt/oha/1.17.0/oha"
   RUBY = "#{H}/.local/share/mise/installs/ruby/4.0.9/bin/ruby"
   APP = "#{H}/bench/rails"
   MODRB = "#{H}/build/mod_rb-linux/mod_rb.so"
+  SPOOL = "#{H}/bench/spool"
   ROOT = "#{H}/bench/results"
   SHARED = "/mnt/c/var/log/mod_rb-bench"
   PWSH = "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
@@ -102,6 +106,16 @@ OUT = "#{ROOT}/#{RUN_ID}"
 FileUtils.mkdir_p(OUT)
 ENV["BENCH_OUT"] = OUT
 ENV["BENCH_CONF"] = CONF_DIR
+# The paths the confs take from the environment (no machine paths in conf/).
+ENV["BENCH_APP"] = APP
+ENV["BENCH_MODULE"] = MODRB
+ENV["BENCH_SPOOL"] = SPOOL
+unless WIN
+  ENV["BENCH_HTTPD_ROOT"] = HTTPD_ROOT
+  ENV["BENCH_BUNDLE"] = APP_ENV.fetch("BUNDLE_PATH")
+  ENV["BENCH_RUBY"] = RUBY
+  ENV["BENCH_PASSENGER"] = PASSENGER
+end
 LOG = File.open("#{OUT}/driver.log", "a")
 LOG.sync = true
 
@@ -520,7 +534,7 @@ def versions
     "httpd" => hv[/Server version:\s*(.*)/, 1], "apr" => hv[/Server loaded:\s*(.*)/, 1], "mpm" => hv[/Server MPM:\s*(.*)/, 1],
     "client" => `"#{OHA}" --version`.strip, "client_sha256" => Digest::SHA256.file(OHA).hexdigest,
     "client_worker_threads" => OHA_THREADS,
-    "mod_rb_svnversion" => (WIN ? `svnversion C:/Users/example/Projects/mod_rb`.strip : `svnversion /mnt/c/Users/example/Projects/mod_rb 2>/dev/null`.strip),
+    "mod_rb_svnversion" => (IO.popen(["svnversion", REPO], err: File::NULL, &:read).strip rescue "?"),
     "mod_rb_so" => MODRB, "mod_rb_sha256" => Digest::SHA256.file(MODRB).hexdigest,
     "app" => APP, "rails_env" => "development", "threads" => "3 per setup (RubyThreads 3, Puma -t 3:3; D: 3 processes x 1; A3: 3 children x RubyThreads 1)",
     # Requests per keep-alive connection, read from the files the servers load.

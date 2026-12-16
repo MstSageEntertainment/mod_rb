@@ -135,6 +135,15 @@ class HeavyController < ApplicationController
     render plain: "gc #{before} -> #{GC.count}\n"
   end
 
+  # The Gemfile the app's bundle came from, its root and the working directory:
+  # the app's own Gemfile in config.ru mode and in Ruby-file mode (-D FILE_MODE),
+  # where the working directory is httpd's, not the app's (no RubyAppDir).
+  def bundle
+    gemfile = Bundler.default_gemfile.to_s
+    render json: { gemfile: gemfile, root: Rails.root.to_s, cwd: Dir.pwd,
+                   own: File.identical?(gemfile, Rails.root.join("Gemfile").to_s) }
+  end
+
   # Rescues the timeout (mod_rb's ModRb::Timeout < Timeout::Error) and answers.
   def swallow
     begin

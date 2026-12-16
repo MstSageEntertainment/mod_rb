@@ -83,6 +83,7 @@ It runs these steps, one at a time:
 | exports | the module exports `rb_module` only |
 | config | `httpd -t` on generated configs: a `RubyPassEnv` source written as `${...}` or undefined, or a `RubyEnv`/`RubyPassEnv` name written as `${...}`, is refused without printing the value; the correct form passes; a started instance logs a count of variables, never a name |
 | rows-win | the test app's rows on Windows, plus the startup version line |
+| file-win | the test app loaded as a Ruby file (`-D FILE_MODE`) on a subset of the rows: each passes, the log names the Ruby file and shows no config.ru-mode line, and the app's own Gemfile is the one in use |
 | lint-win | the rows under `Rack::Lint` |
 | crash-win | crash counting on Windows; the counter directory refused as a junction, and a held lock waited for 10 s at most |
 | linux-event, linux-prefork | the rows on Linux under both MPMs |

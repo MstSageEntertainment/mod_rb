@@ -453,6 +453,13 @@ row "heavy: kill in the action", heavy: true, get: "/heavy/kill", read_timeout: 
     mod_rb: { status: 500 }, puma: { info: true }
 row "heavy: swallowed timeout", heavy: true, get: "/heavy/swallow?s=#{T + 2}",
     mod_rb: { status: 500, max_total: T + 1.5 }, puma: { status: 200 }
+# The app's own Gemfile: Bundler.default_gemfile is Rails.root/Gemfile, in
+# config.ru mode and in Ruby-file mode (-D FILE_MODE, release-check's
+# file-win). The working directory is shown, not judged: the app's with
+# RubyAppDir, httpd's without.
+row "heavy: bundle, the app's own Gemfile", heavy: true, get: "/heavy/bundle", status: 200,
+    show: ->(r) { j = json_of(r); "gemfile #{j['gemfile']}; cwd #{j['cwd']}" },
+    check: ->(r) { json_of(r)["own"] == true || "not the app's Gemfile: #{r[:body].to_s[0, 300]}" }
 # One chunk of 100 MB: Content-Length on every run since the one-chunk
 # lookahead (r50); before it, chunked about 1 run in 7.
 row "heavy: send_data 100 MB", heavy: true, get: "/heavy/huge_data/100", status: 200, framing: :length,
@@ -1053,7 +1060,9 @@ ROWS.each do |rw|
     notes = ["#{e.class}"]
   end
   counts[verdict] += 1
-  printf("%-4s %-46s %s%s\n", verdict, rw[:name], describe(r), notes.empty? ? "" : "  <- #{notes.join('; ')}")
+  # spec[:show]: what a row prints after its result, pass or fail.
+  shown = (s = spec && spec[:show] && (spec[:show].call(r) rescue nil)) ? "  [#{s}]" : ""
+  printf("%-4s %-46s %s%s%s\n", verdict, rw[:name], describe(r), shown, notes.empty? ? "" : "  <- #{notes.join('; ')}")
 end
 puts "#{counts['PASS']} pass, #{counts['FAIL']} fail, #{counts['INFO']} info"
 exit(counts["FAIL"].zero? ? 0 : 1)

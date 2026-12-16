@@ -11,8 +11,8 @@
 #   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR] [-Fns DIR]
 #   pwsh -File test\release-check.ps1 -RootResult C:\var\log\mod_rb-release\<run>\linux-root.txt
 #
-# Steps: preflight build format boundary exports config rows-win lint-win crash-win
-#        linux-event linux-prefork (+ linux-root through -RootResult)
+# Steps: preflight build format boundary exports config rows-win file-win lint-win
+#        crash-win linux-event linux-prefork (+ linux-root through -RootResult)
 # Results: C:\var\log\mod_rb-release\r<rev>-<yyyymmdd-HHmm>\ (each step's log,
 # results.json, summary.md). Exit 0 all passed, 1 any FAIL, 2 only the root
 # run missing. -Tag: the check for a release (src/version.h without a suffix,
@@ -42,9 +42,9 @@ $WslRoot = '/mnt/' + $Root.Substring(0, 1).ToLower() + ($Root.Substring(2) -repl
 $env:PATH = "C:\opt\ruby\current\bin;$env:PATH"
 . "$Root\test\rails\check\fixture.ps1"
 
-$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'config', 'rows-win', 'lint-win', 'crash-win', 'linux-event', 'linux-prefork')
+$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'config', 'rows-win', 'file-win', 'lint-win', 'crash-win', 'linux-event', 'linux-prefork')
 # Rough durations (s), for the soak window.
-$Est = @{ preflight = 10; build = 120; format = 10; boundary = 60; exports = 5; config = 15; 'rows-win' = 240; 'lint-win' = 240
+$Est = @{ preflight = 10; build = 120; format = 10; boundary = 60; exports = 5; config = 15; 'rows-win' = 240; 'file-win' = 90; 'lint-win' = 240
           'crash-win' = 240; 'linux-event' = 600; 'linux-prefork' = 600 }
 # The Lint-everything run's known failures: Lint's InputWrapper has no rewind
 # (Rack 3 doesn't require it); Rails reads a chunked body whole to learn its
@@ -189,15 +189,21 @@ function Test-RowIs([string]$Line, [string[]]$Names) {
     $false
 }
 function Get-RowLabel([string]$Line) { ($Line.Substring(5) -split '\s{2,}|\s\d{3}\s')[0].Trim() }
-function Invoke-Rows([string]$Step, [string[]]$Defines) {
+# -Only REGEX: just those rows (rows.rb --only), without the no-root mount,
+# the spool checks or the abort row alone.
+function Invoke-Rows([string]$Step, [string[]]$Defines, [string]$Only) {
     Stop-Fixture
     $off = Get-FixtureLogSize
     if (-not (Start-Fixture -Defines $Defines)) { return @{ ok = $false; detail = 'the fixture did not start'; lines = @(); log = '' } }
     $lines = Invoke-Logged $Step {
-        ruby "$Root\test\rails\check\rows.rb" "$FxBase/rbtest" --heavy --spool "$Root\build\spool" --noroot "$FxBase/norootrb" --error-log $FxLog
+        if ($Only) {
+            ruby "$Root\test\rails\check\rows.rb" "$FxBase/rbtest" --heavy --error-log $FxLog --only $Only
+        } else {
+            ruby "$Root\test\rails\check\rows.rb" "$FxBase/rbtest" --heavy --spool "$Root\build\spool" --noroot "$FxBase/norootrb" --error-log $FxLog
+        }
     }
     $alone = @()
-    if (-not $Defines) {
+    if (-not $Defines -and -not $Only) {
         $alone = ruby "$Root\test\rails\check\rows.rb" "$FxBase/rbtest" --heavy --error-log $FxLog --output-abort --only 'before an abort' 2>&1 | ForEach-Object { "$_" }
         $alone | Add-Content "$Out\$Step.log"
     }
@@ -385,6 +391,44 @@ $Steps['rows-win'] = {
     $d = "$sum; the abort row alone $(if ($alone) { 'PASS' } else { 'not PASS' }); crit $crit; startup line $(if ($started) { 'matches' } else { "lacks '$vline'" })"
     if ($fails) { $d += "; FAIL: $(($fails | ForEach-Object { Get-RowLabel $_ }) -join ', ')" }
     if ($otherInfo) { $d += "; unexpected INFO: $(($otherInfo | ForEach-Object { Get-RowLabel $_ }) -join ', ')" }
+    @{ status = $(if ($ok) { 'PASS' } else { 'FAIL' }); detail = $d }
+}
+
+# The test app loaded as a Ruby file (-D FILE_MODE: test/rails/file_mode.rb,
+# no RubyAppDir), on a subset of the rows: a real Rails app that runs its own
+# bundler/setup inside the load (finding 21's path). Every listed row must
+# pass, the log must name file_mode.rb and show no config.ru-mode line, and
+# the bundle row shows the app's own Gemfile and the working directory.
+$FileRows = @('index', 'asset (Propshaft)', 'send_file 1 MiB (to_path)', 'Enumerator, 5 lines 0.5 s apart (stream)',
+              'SSE, 6 events 0.5 s apart (Live)', 'env: SCRIPT_NAME and URLs', 'version: ModRb::VERSION, REVISION and the startup line',
+              'cookies: plain, signed, encrypted', 'session: counter across requests', 'form: CSRF token, 303, flash',
+              'upload: multipart, two files', 'raw body, Content-Length 5 MB', 'heavy: slow action past RubyTimeout',
+              'heavy: raise in the action (error page)', 'heavy: kill in the action', "heavy: bundle, the app's own Gemfile")
+$BundleRow = "heavy: bundle, the app's own Gemfile"
+$Steps['file-win'] = {
+    $only = '\A(' + (($FileRows | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\z'
+    $r = Invoke-Rows 'file-win' @('FILE_MODE') $only
+    if (-not $r.lines) { return @{ status = 'FAIL'; detail = $r.detail } }
+    $sum = Get-RowsSummary $r.lines
+    $pass = Get-RowLines $r.lines 'PASS'
+    $fails = Get-RowLines $r.lines 'FAIL'
+    $info = Get-RowLines $r.lines 'INFO'
+    $missing = @($FileRows | Where-Object { $n = $_; -not ($pass | Where-Object { Test-RowIs $_ @($n) }) })
+    $crit = ([regex]::Matches($r.log, ':(crit|alert|emerg)\]')).Count
+    $vline = "mod_rb $($script:Version) ($(Get-RevLabel $script:Rev))"
+    $started = $r.log.Contains($vline)
+    $app = ($Root -replace '\\', '/') + '/test/rails/file_mode.rb'
+    $loaded = $r.log.Contains("loaded app from $app")
+    $rackup = $r.log.Contains('config.ru mode:')
+    $shown = @($pass | Where-Object { Test-RowIs $_ @($BundleRow) } | ForEach-Object { if ($_ -match '  \[(.*)\]') { $Matches[1] } })
+    $ok = $sum -and $pass.Count -eq $FileRows.Count -and -not $missing -and -not $fails -and -not $info -and $crit -eq 0 -and
+          $started -and $loaded -and -not $rackup
+    $d = "$sum (of $($FileRows.Count) listed); crit $crit; startup line $(if ($started) { 'matches' } else { "lacks '$vline'" })" +
+         "; $(if ($loaded) { 'loaded file_mode.rb' } else { 'no "loaded app from file_mode.rb" line' })" +
+         "; $(if ($rackup) { 'a config.ru mode line (not Ruby-file mode)' } else { 'no config.ru mode line' })"
+    if ($shown) { $d += "; $($shown[0])" }
+    if ($missing) { $d += "; not PASS: $($missing -join ', ')" }
+    if ($info) { $d += "; unexpected INFO: $(($info | ForEach-Object { Get-RowLabel $_ }) -join ', ')" }
     @{ status = $(if ($ok) { 'PASS' } else { 'FAIL' }); detail = $d }
 }
 

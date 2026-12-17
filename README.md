@@ -15,7 +15,7 @@ application server, so there is nothing else to start, supervise or proxy to.
 
 ## Status
 
-Version `1.0.0-dev`: development before the first release. Tested on:
+Version `1.0.0`: the first release. Tested on:
 
 - Windows with mpm_winnt;
 - Linux with the event and prefork MPMs (worker shares event's code path but

@@ -353,6 +353,11 @@ void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
 void modrb_crash_guard_process(void);
 void modrb_crash_guard_thread(void);
 
+/* mod_rb.c (finding 51): takes the handle APR caches for the calling worker
+ * thread, so it is closed when the thread ends (Windows; no-op on Unix).
+ * Plain C, called once at the start of each worker thread. */
+void modrb_worker_thread_mark(void);
+
 /* output.c: the app's stdout and stderr into the error log (finding 29;
  * plain C, no Ruby). child_init calls it before the VM thread exists; the
  * drain runs in a pchild cleanup, and before worker/event's exit(0). */

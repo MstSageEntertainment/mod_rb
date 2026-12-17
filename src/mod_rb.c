@@ -5,7 +5,8 @@
 
 #include "mod_rb.h"
 
-#include "apr_portable.h" /* apr_os_file_get */
+#include "apr_portable.h" /* apr_os_file_get, apr_os_thread_current */
+#include "apr_version.h"  /* APR_MAJOR_VERSION, APR_MINOR_VERSION */
 #ifdef _WIN32
 /* MultiByteToWideChar, SecureZeroMemory, GetFinalPathNameByHandleW */
 #include <windows.h>
@@ -2233,6 +2234,54 @@ static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
      * set up, rather than restarting an aborting app without a limit. */
     return modrb_abort_post_config(pconf, ptemp, s);
 }
+
+#ifdef _WIN32
+/*
+ * Finding 51: each worker thread that ends must not leave a handle to itself.
+ *
+ * httpd's error log prints the tid field through apr_os_thread_current()
+ * (log.c:650). On a thread APR didn't create, APR 1.7.6 duplicates a real
+ * handle to the thread and caches it in a TLS slot that nothing ever closes
+ * (threadproc/win32/thread.c:209-227; checked 2026-12-16: APR 1.8.x and
+ * trunk do the same, and close it only through an apr_thread_t that wraps
+ * it, which mod_rb never makes). Ruby creates the worker threads, and every
+ * worker that logs once keeps that handle after it ends (one per killed
+ * worker, at least: its exit line).
+ *
+ * The worker takes that handle itself when it starts (APR caches it, so its
+ * later log lines get the same one) and keeps it in modrb_worker_handle.
+ * The close runs at DLL_THREAD_DETACH, the thread's last code: Ruby can
+ * still run app code on the thread after modrb_worker_exit returns (thread
+ * end hooks, the report_on_exception write, thread.c:700-799 in Ruby 4.0.9).
+ * At detach only DllMains and TLS callbacks are left; httpd 2.4.69, APR
+ * 1.7.6 and apr-util 1.6.5 have none, and Ruby and its gems don't import
+ * APR. DllMain makes only the CloseHandle (kernel32 under the loader lock,
+ * per Microsoft's DllMain best practices) and no APR call. APR's slot can't
+ * be cleared (libapr doesn't export its index), so it keeps the closed value
+ * until the thread is gone. Only worker threads: an APR-created thread's
+ * slot holds a handle APR owns and closes itself. Another APR line takes no
+ * handle, so it leaks again rather than closes twice.
+ */
+static __declspec(thread) HANDLE modrb_worker_handle;
+
+void modrb_worker_thread_mark(void) {
+#if APR_MAJOR_VERSION == 1 && APR_MINOR_VERSION == 7
+    modrb_worker_handle = apr_os_thread_current();
+#endif
+}
+
+BOOL WINAPI DllMain(HINSTANCE dll, DWORD reason, LPVOID reserved) {
+    (void)dll;
+    (void)reserved;
+    if (reason == DLL_THREAD_DETACH && modrb_worker_handle != NULL) {
+        CloseHandle(modrb_worker_handle);
+        modrb_worker_handle = NULL;
+    }
+    return TRUE;
+}
+#else
+void modrb_worker_thread_mark(void) {}
+#endif
 
 static void modrb_register_hooks(apr_pool_t *p) {
     /* Finding 18: the child must finish mpm_winnt's listener handoff

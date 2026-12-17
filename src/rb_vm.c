@@ -1005,6 +1005,8 @@ static VALUE modrb_worker_loop(VALUE arg) {
 static VALUE modrb_worker_main(void *data) {
     /* Finding 18: a crash on this thread ends the child as restartable. */
     modrb_crash_guard_thread();
+    /* Finding 51: the handle APR caches for this thread, closed at its end. */
+    modrb_worker_thread_mark();
 
     return rb_ensure(modrb_worker_loop, (VALUE)data, modrb_worker_exit,
                      (VALUE)data);

@@ -55,6 +55,12 @@ Version `1.0.0-dev`: development before the first release. Tested on:
   behind the front.
 - **Only builds made with MSVC on Windows** (`x64-mswin64_140` Ruby). The
   MinGW Ruby builds are not supported.
+- **On Windows, a thread the app starts keeps one handle after it ends if it
+  wrote to `rack.errors`.** httpd's error log opens a handle to each thread
+  that logs and never closes it for threads that Apache's runtime (APR)
+  didn't start. mod_rb closes it for its own worker threads, not for the
+  app's. An app that starts many short-lived threads should write their
+  output to stdout or stderr, which mod_rb logs from its own thread.
 
 ## Quick start
 

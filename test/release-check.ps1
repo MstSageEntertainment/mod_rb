@@ -12,7 +12,8 @@
 #   pwsh -File test\release-check.ps1 -RootResult C:\var\log\mod_rb-release\<run>\linux-root.txt
 #
 # Steps: preflight build format boundary exports config rows-win file-win lint-win
-#        crash-win linux-event linux-prefork (+ linux-root through -RootResult)
+#        crash-win handles-win linux-event linux-prefork (+ linux-root through
+#        -RootResult)
 # Results: C:\var\log\mod_rb-release\r<rev>-<yyyymmdd-HHmm>\ (each step's log,
 # results.json, summary.md). Exit 0 all passed, 1 any FAIL, 2 only the root
 # run missing. -Tag: the check for a release (src/version.h without a suffix,
@@ -42,10 +43,10 @@ $WslRoot = '/mnt/' + $Root.Substring(0, 1).ToLower() + ($Root.Substring(2) -repl
 $env:PATH = "C:\opt\ruby\current\bin;$env:PATH"
 . "$Root\test\rails\check\fixture.ps1"
 
-$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'config', 'rows-win', 'file-win', 'lint-win', 'crash-win', 'linux-event', 'linux-prefork')
+$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'config', 'rows-win', 'file-win', 'lint-win', 'crash-win', 'handles-win', 'linux-event', 'linux-prefork')
 # Rough durations (s), for the soak window.
 $Est = @{ preflight = 10; build = 120; format = 10; boundary = 60; exports = 5; config = 15; 'rows-win' = 240; 'file-win' = 90; 'lint-win' = 240
-          'crash-win' = 240; 'linux-event' = 600; 'linux-prefork' = 600 }
+          'crash-win' = 240; 'handles-win' = 90; 'linux-event' = 600; 'linux-prefork' = 600 }
 # The Lint-everything run's known failures: Lint's InputWrapper has no rewind
 # (Rack 3 doesn't require it); Rails reads a chunked body whole to learn its
 # length and rewinds only if it can, and two rows call rewind themselves.
@@ -458,6 +459,17 @@ $Steps['crash-win'] = {
     $d = "$p PASS, $($f.Count) FAIL (segv, abort, null counted and restarted; exit3 stops the server, documented; counter directory: a junction refused, a held lock waited 10 s; crash load capped at 6, then an early 503)"
     if ($f) { $d += "; $(($f | ForEach-Object { $_.Line.Substring(5, [Math]::Min(60, $_.Line.Length - 5)) }) -join '; ')" }
     @{ status = $(if ($code -eq 0 -and $f.Count -eq 0 -and $p -ge 8) { 'PASS' } else { 'FAIL' }); detail = $d }
+}
+
+# Finding 51: 20 workers killed on the fixture leave no handle to a dead thread
+# (test/rails/check/kill-handles.ps1).
+$Steps['handles-win'] = {
+    $o = Invoke-Logged 'handles-win' { pwsh -NoProfile -File "$Root\test\rails\check\kill-handles.ps1" -Kills 20 }
+    $code = $LASTEXITCODE
+    $p = @($o | Select-String '^PASS '); $f = @($o | Select-String '^FAIL ')
+    $d = (@($p) + @($f) | ForEach-Object { $_.Line }) -join '; '
+    if (-not $d) { $d = 'no verdict lines' }
+    @{ status = $(if ($code -eq 0 -and $f.Count -eq 0 -and $p.Count -eq 2) { 'PASS' } else { 'FAIL' }); detail = $d }
 }
 
 foreach ($mpm in 'event', 'prefork') {

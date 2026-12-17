@@ -1,7 +1,8 @@
 # Installing mod_rb on Windows
 
-The paths below are examples: `C:\opt\httpd\2.4` for httpd and
-`C:\opt\ruby\4.0.9` for Ruby.
+The paths in these docs are an example layout, not a requirement: `C:\opt`
+for software (`C:\opt\httpd\2.4` for httpd, `C:\opt\ruby\4.0.9` for Ruby),
+`C:\etc` for configuration, `C:\var` for logs and `C:\srv` for apps.
 
 ## Prerequisites
 

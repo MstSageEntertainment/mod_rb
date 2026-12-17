@@ -4,6 +4,9 @@ This guide is for running an app on mod_rb in production. It assumes the
 module is installed ([Windows](install-windows.md), [Linux](install-linux.md))
 and uses the [directives](directives.md).
 
+The paths here are an example layout; see
+[install-windows.md](install-windows.md).
+
 ## 1. One httpd instance per app, behind a front
 
 Run each app in its own httpd instance, listening on a loopback address, with

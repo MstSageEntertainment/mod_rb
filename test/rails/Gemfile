@@ -1,5 +1,5 @@
 # mod_rb's Rails 8.1 test app: one route per feature mod_rb must handle.
-# Development mode only. Versions pinned to what the app under test runs.
+# Development mode only; versions pinned in Gemfile.lock (with checksums).
 source "https://rubygems.org"
 
 gem "railties", "8.1.4.1"

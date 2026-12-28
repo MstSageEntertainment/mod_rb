@@ -19,8 +19,11 @@
 # Other services are only looked at, before and after: they must be as they were
 # (-Others). It doesn't start while the timing lock is held.
 #
-# Prints PASS and FAIL lines and "===== service: all passed (N)", or "N failed".
-# Exits 1 on any FAIL. Takes about two minutes.
+# Prints a line before each step, with the most it may take, PASS and FAIL lines
+# and "===== service: all passed (N)", or "N failed". Exits 1 on any FAIL. Takes
+# about two minutes. What another program, WMI or the service manager is asked
+# has a limit as well; past it the run fails, and removes what it made. The log
+# of an earlier run is kept, under a name with its time.
 param(
     [string]$Build = "$PSScriptRoot\..\..\build",
     [string]$HttpdRoot = 'C:\opt\httpd\current',
@@ -39,26 +42,111 @@ if (Test-Path C:\var\lock\timing.lock) { 'the timing lock is held; try again lat
 
 $script:pass = 0
 $script:fail = 0
+if (Test-Path $Log) {
+    $f = Get-Item $Log
+    Move-Item $Log "$($f.DirectoryName)\$($f.BaseName)-$($f.LastWriteTime.ToString('yyyyMMdd-HHmmss'))$($f.Extension)" -Force
+}
 Set-Content $Log "service.ps1, $(Get-Date -Format s)"
 function Say([string]$Text) { Write-Host $Text; Add-Content $Log $Text }
 function Report([string]$Name, [bool]$Ok, [string]$Detail = '') {
     if ($Ok) { $script:pass++ } else { $script:fail++ }
     Say "$(if ($Ok) { 'PASS' } else { 'FAIL' }) ${Name}$(if ($Detail) { " : $Detail" })"
 }
+
+# --- limits -------------------------------------------------------------------
+
+# Say what comes next. All of it together may take $Limit seconds.
+function Step([string]$Text, [double]$Limit) {
+    $script:step = $Text
+    $script:until = (Get-Date).AddSeconds($Limit)
+    Say "... $Text (at most $Limit s)"
+}
+# What is left for something that may take $Limit seconds itself.
+function Get-Left([double]$Limit) {
+    $left = ($script:until - (Get-Date)).TotalSeconds
+    if ($left -le 0) { throw "'$($script:step)' took longer than its limit" }
+    [Math]::Min($left, $Limit)
+}
 # Until the block gives something, or the limit in seconds: $null.
 function Within([double]$Limit, [scriptblock]$Block) {
+    $Limit = Get-Left $Limit
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $next = 10
     do {
         $r = & $Block
         if ($r) { return $r }
+        if ($sw.Elapsed.TotalSeconds -ge $next) { Say "    still waiting after $next s"; $next += 10 }
         Start-Sleep -Milliseconds 100
     } while ($sw.Elapsed.TotalSeconds -lt $Limit)
+}
+# Another program, its output as lines. Past the limit it is ended: an error.
+function Invoke-Program([double]$Limit, [string]$File, [string[]]$Arguments) {
+    $Limit = Get-Left $Limit
+    $info = [Diagnostics.ProcessStartInfo]::new($File)
+    foreach ($a in $Arguments) { $info.ArgumentList.Add($a) }
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($info)
+    try {
+        $p.StandardInput.Close()
+        $text = $p.StandardOutput.ReadToEndAsync(), $p.StandardError.ReadToEndAsync()
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        # In short waits, so that Ctrl+C is noticed
+        while (-not $p.WaitForExit(100)) {
+            if ($sw.Elapsed.TotalSeconds -ge $Limit) {
+                $p.Kill($true)
+                throw "$(Split-Path $File -Leaf) $($Arguments | Select-Object -First 2) took longer than $([Math]::Round($Limit)) s"
+            }
+        }
+        # Something it started may still hold its output
+        foreach ($t in $text) { if ($t.Wait(2000)) { $t.Result -split '\r?\n' | Where-Object { $_ } } }
+    } finally { $p.Dispose() }
+}
+function Invoke-Sc([string[]]$Arguments) { Invoke-Program 40 "$env:SystemRoot\System32\sc.exe" $Arguments }
+function Invoke-Icacls([string[]]$Arguments) { Invoke-Program 30 "$env:SystemRoot\System32\icacls.exe" $Arguments }
+function Invoke-Curl([string[]]$Arguments) { Invoke-Program 15 "$env:SystemRoot\System32\curl.exe" (@('-s', '-m', '10') + $Arguments) }
+# A block that may hang inside PowerShell, in a runspace of its own: it has only
+# its arguments, and any error in it is one here. Past the limit it is left behind.
+$script:space = $null
+function Invoke-Limited([string]$What, [double]$Limit, [scriptblock]$Block, [object[]]$Arguments = @()) {
+    $Limit = Get-Left $Limit
+    if (-not $script:space) {
+        $script:space = [runspacefactory]::CreateRunspace()
+        $script:space.Open()
+        $script:space.SessionStateProxy.SetVariable('ErrorActionPreference', 'Stop')
+    }
+    $ps = [powershell]::Create()
+    $ps.Runspace = $script:space
+    [void]$ps.AddScript($Block.ToString(), $true)
+    foreach ($a in $Arguments) { [void]$ps.AddArgument($a) }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $run = $ps.BeginInvoke()
+    $done = $false
+    try {
+        while (-not $run.AsyncWaitHandle.WaitOne(100)) {
+            if ($sw.Elapsed.TotalSeconds -ge $Limit) { throw "$What took longer than $([Math]::Round($Limit)) s" }
+        }
+        $done = $true
+        try { $ps.EndInvoke($run) } catch { throw "${What}: $($_.Exception.GetBaseException().Message)" }
+    } finally {
+        if ($done) { $ps.Dispose() } else { [void]$ps.BeginStop($null, $null); $script:space = $null }
+    }
+}
+function Get-Wmi([string]$Class, [string]$Filter = '') {
+    Invoke-Limited "WMI, $Class" 30 {
+        param($Class, $Filter)
+        $a = if ($Filter) { @{ Filter = $Filter } } else { @{} }
+        Get-CimInstance $Class -OperationTimeoutSec 25 @a
+    } $Class, $Filter
 }
 
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 public static class ModrbObject {
     [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr OpenFileMappingW(uint access, bool inherit, string name);
@@ -86,6 +174,29 @@ public static class ModrbObject {
             return sd;
         } finally { CloseHandle(h); }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WtsProcess { public uint Session, Id; public IntPtr Name, Sid; }
+    [DllImport("wtsapi32", SetLastError = true)]
+    static extern bool WTSEnumerateProcessesW(IntPtr server, uint reserved, uint version, out IntPtr list, out uint count);
+    [DllImport("wtsapi32")]
+    static extern void WTSFreeMemory(IntPtr list);
+
+    // Every process's account by process id, "" where Windows doesn't say. One
+    // call for all: WMI's GetOwnerSid takes most of a second for each.
+    public static Dictionary<int, string> Owners() {
+        IntPtr list;
+        uint count;
+        if (!WTSEnumerateProcessesW(IntPtr.Zero, 0, 1, out list, out count)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            var owners = new Dictionary<int, string>();
+            for (int i = 0; i < count; i++) {
+                var p = Marshal.PtrToStructure<WtsProcess>(list + i * Marshal.SizeOf<WtsProcess>());
+                owners[(int)p.Id] = p.Sid == IntPtr.Zero ? "" : new SecurityIdentifier(p.Sid).Value;
+            }
+            return owners;
+        } finally { WTSFreeMemory(list); }
+    }
 }
 '@
 
@@ -100,55 +211,109 @@ function Get-Sid([string]$Name) {
     # has set: with SilentlyContinue even a throw would go on to the next line.
     $ErrorActionPreference = 'Stop'
     # A service's SID is computed from its name; the service needn't be there.
-    $text = "$(sc.exe showsid $Name 2>&1)"
+    $text = "$(Invoke-Sc 'showsid', $Name)"
     if ($text -notmatch 'S-1-5-80(-\d+){5}(?![\d-])') { throw "no service SID for ${Name}: $text" }
     $Matches[0]
 }
-function Get-OwnerSid($Process) {
-    try { (Invoke-CimMethod -InputObject $Process -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { 'unknown' }
+function Get-Owners { Invoke-Limited 'the accounts of all processes' 30 { [ModrbObject]::Owners() } }
+function Get-OwnerSid([int]$Id, $Owners) {
+    if ($Owners[$Id]) { return $Owners[$Id] }
+    $sid = Invoke-Limited "the account of process $Id" 15 {
+        param($Id)
+        try {
+            (Get-CimInstance Win32_Process -Filter "ProcessId=$Id" -OperationTimeoutSec 10 |
+                Invoke-CimMethod -MethodName GetOwnerSid -OperationTimeoutSec 10).Sid
+        } catch { 'unknown' }
+    } $Id
+    if ($sid) { "$sid" } else { 'unknown' }
 }
-function Test-Service([string]$Name) { [bool](Get-Service -Name $Name -ErrorAction SilentlyContinue) }
+# The ids of the processes that run as this account
+function Get-Own([string]$Sid) {
+    $owners = Get-Owners
+    $ask = @($owners.Keys | Where-Object { $_ -notin 0, 4 -and -not $owners[$_] }) # 0, 4: the system's own
+    if ($ask) { Say "    asking WMI about $($ask.Count) of $($owners.Count) processes, most of a second each" }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $asked = 0
+    @($owners.Keys | Where-Object { $owners[$_] -eq $Sid }) + @($ask | Where-Object {
+            if ($sw.Elapsed.TotalSeconds -ge 10) { Say "    $asked asked"; $sw.Restart() }
+            $asked++
+            (Get-OwnerSid $_ $owners) -eq $Sid
+        })
+}
+# Running, Stopped, ...; '' if there is no such service
+function Get-State([string]$Name) {
+    "$(Invoke-Limited "the state of $Name" 20 { param($Name) Get-Service -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Status)" } } $Name)"
+}
+function Test-Service([string]$Name) { [bool](Get-State $Name) }
 
+# One step of removing: an error in it, a limit too, doesn't stop the others.
+function Invoke-Removal([string]$Text, [double]$Limit, [scriptblock]$Block) {
+    try {
+        Step "remove: $Text" $Limit
+        & $Block | Out-Null
+    } catch { $script:trouble += "${Text}: $($_.Exception.Message)" }
+}
 # Everything of one run. Gives what it couldn't remove.
 function Remove-All([string]$Name) {
     $dir = Get-Dir $Name
+    $script:trouble = @()
     # Without the account's SID nothing says which processes and which profile are
     # its own: then none is touched, and that is reported as left.
     $sid = ''
     $why = 'no SID'
+    Step "remove: the SID of NT SERVICE\$Name" 45
     try { $sid = [string](Get-Sid $Name) } catch { $why = $_.Exception.Message }
     $known = $sid -match '^S-1-5-80(-\d+){5}$'
-    if (Test-Service $Name) {
-        sc.exe stop $Name | Out-Null
-        [void](Within 60 { (Get-Service $Name).Status -eq 'Stopped' })
+    Invoke-Removal "stop $Name" 110 {
+        if (Test-Service $Name) {
+            Invoke-Sc 'stop', $Name
+            Within 60 { (Get-State $Name) -eq 'Stopped' }
+        }
     }
     # Whatever still runs as its account, which no other service has
     if ($known) {
-        Get-CimInstance Win32_Process | Where-Object { (Get-OwnerSid $_) -eq $sid } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Invoke-Removal 'processes that still run as its account' 900 {
+            Get-Own $sid | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+        }
     }
-    if (Test-Service $Name) {
-        sc.exe delete $Name | Out-Null
-        [void](Within 20 { -not (Test-Service $Name) })
+    Invoke-Removal "delete $Name" 70 {
+        if (Test-Service $Name) {
+            Invoke-Sc 'delete', $Name
+            Within 20 { -not (Test-Service $Name) }
+        }
     }
     # Windows makes a profile for the account as the service starts
     if ($known) {
-        [void](Within 30 {
-                $p = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-                if ($p) { $p | Remove-CimInstance -ErrorAction SilentlyContinue }
-                -not (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
-            })
+        Invoke-Removal "its account's profile" 90 {
+            Within 30 {
+                Invoke-Limited 'removing the profile' 60 {
+                    param($Sid)
+                    $p = Get-CimInstance Win32_UserProfile -Filter "SID='$Sid'" -OperationTimeoutSec 25
+                    if ($p) { $p | Remove-CimInstance -OperationTimeoutSec 25 -ErrorAction SilentlyContinue }
+                } $sid
+                -not (Get-Wmi Win32_UserProfile "SID='$sid'")
+            }
+        }
     }
-    [void](Within 20 {
-            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+    Invoke-Removal $dir 60 {
+        Within 20 {
+            Invoke-Limited "removing $dir" 40 {
+                param($Dir)
+                if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir -ErrorAction SilentlyContinue }
+            } $dir
             -not (Test-Path $dir)
-        })
+        }
+    }
+    Step 'remove: look for what is left' 60
     @(
-        if (Test-Service $Name) { "the service $Name" }
-        if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\$Name") { "the registry key of $Name" }
-        if (-not $known) { "the processes and the profile of NT SERVICE\$Name, not touched ($why)" }
-        elseif (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") { "the profile of NT SERVICE\$Name" }
-        if (Test-Path $dir) { $dir }
+        $script:trouble
+        try {
+            if (Test-Service $Name) { "the service $Name" }
+            if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\$Name") { "the registry key of $Name" }
+            if (-not $known) { "the processes and the profile of NT SERVICE\$Name, not touched ($why)" }
+            elseif (Get-Wmi Win32_UserProfile "SID='$sid'") { "the profile of NT SERVICE\$Name" }
+            if (Test-Path $dir) { $dir }
+        } catch { "not known: $($_.Exception.Message)" }
     )
 }
 
@@ -156,7 +321,7 @@ function Remove-All([string]$Name) {
 
 # The handler modrb-test-app of the test build: what httpd's child has.
 function Get-View {
-    $text = (curl.exe -s -m 10 -H 'Host: a.test' "http://127.0.0.1:$port/modrb-test") -join "`n"
+    $text = (Invoke-Curl '-H', 'Host: a.test', "http://127.0.0.1:$port/modrb-test") -join "`n"
     $v = @{}
     [regex]::Matches($text, '(?m)^(\w+) (.*?)\r?$') | ForEach-Object { $v[$_.Groups[1].Value] = $_.Groups[2].Value }
     $v
@@ -164,15 +329,15 @@ function Get-View {
 # The app itself, over its socket.
 function Test-App($View) {
     $env:MODRB_HOST_PATH = '/get'
-    [bool]((& "$Build\modrb_host_test.exe" $View.path $View.token get) -match 'PASS')
+    [bool]((Invoke-Program 20 "$Build\modrb_host_test.exe" $View.path, $View.token, 'get') -match 'PASS')
 }
 function Wait-Ready([string]$NotPath = '') {
     Within 40 { $v = Get-View; if ($v.state -eq '2' -and $v.path -ne $NotPath -and (Test-App $v)) { $v } }
 }
-function Get-Parent { [int](Get-CimInstance Win32_Service -Filter "Name='$Name'").ProcessId }
+function Get-Parent { [int](Get-Wmi Win32_Service "Name='$Name'").ProcessId }
 # The processes under httpd's parent: @{ httpd; modrb_watch; modrb_host }
 function Get-Tree([int]$Parent) {
-    $all = Get-CimInstance Win32_Process
+    $all = Get-Wmi Win32_Process
     $kids = @($all | Where-Object ParentProcessId -EQ $Parent)
     $watch = @($kids | Where-Object Name -EQ 'modrb_watch.exe')
     @{
@@ -188,7 +353,8 @@ function Get-Alive([int[]]$Pids) { @($Pids | Where-Object { Get-Process -Id $_ -
 # Every process is the account's, in the services' session.
 function Test-Accounts($Tree) {
     $l = @($Tree.Values | ForEach-Object { $_ })
-    $bad = @($l | Where-Object { $_.SessionId -ne 0 -or (Get-OwnerSid $_) -ne $sid })
+    $owners = Get-Owners
+    $bad = @($l | Where-Object { $_.SessionId -ne 0 -or (Get-OwnerSid $_.ProcessId $owners) -ne $sid })
     $l.Count -eq 4 -and $Tree.httpd.Count -eq 1 -and $Tree.watch.Count -eq 1 -and $Tree.app.Count -eq 1 -and -not $bad
 }
 
@@ -229,8 +395,8 @@ function Report-Access([string]$When, [int]$Parent, $View) {
 # Stop it as services.msc does. Then, at once: is anything left?
 function Report-Stop([string]$When, [int]$Parent, [int[]]$Pids) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    sc.exe stop $Name | Out-Null
-    $stopped = Within 90 { (Get-Service $Name).Status -eq 'Stopped' }
+    Invoke-Sc 'stop', $Name | Out-Null
+    $stopped = Within 90 { (Get-State $Name) -eq 'Stopped' }
     $s = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     Report "${When}: within the service manager's limit of $StopLimit s" ($stopped -and $s -lt $StopLimit) "$s s"
     Report-Nothing $When $Parent $Pids 1
@@ -241,21 +407,28 @@ function Report-Nothing([string]$When, [int]$Parent, [int[]]$Pids, [double]$Limi
     Report "${When}: no process, socket file or shared memory is left" ($Pids.Count -ge 4 -and -not $left) ($left -join ' ')
 }
 function Start-It {
-    sc.exe start $Name | Out-Null
+    Invoke-Sc 'start', $Name | Out-Null
     $v = Wait-Ready
-    $main = Within 30 { (curl.exe -s -m 10 -H 'Host: main.test' "http://127.0.0.1:$port/") -eq 'main app' }
+    $main = Within 30 { (Invoke-Curl '-H', 'Host: main.test', "http://127.0.0.1:$port/") -eq 'main app' }
     @{ view = $v; main = [bool]$main; parent = Get-Parent }
 }
 function Get-Others {
-    @($Others | ForEach-Object { Get-CimInstance Win32_Service -Filter "Name='$_'" } | ForEach-Object { "$($_.Name) $($_.State) $($_.ProcessId)" }) -join ', '
+    @($Others | ForEach-Object { Get-Wmi Win32_Service "Name='$_'" } | ForEach-Object { "$($_.Name) $($_.State) $($_.ProcessId)" }) -join ', '
 }
 
 # --- the run ------------------------------------------------------------------
 
 # What an earlier run left, if its window was closed
-Get-Service | Where-Object Name -Match $Pattern | ForEach-Object {
-    Say "removing $($_.Name), left by an earlier run"
-    Remove-All $_.Name | ForEach-Object { Say "  could not remove $_" }
+Step 'look for services left by an earlier run' 30
+foreach ($n in @(Invoke-Limited 'the list of services' 25 { param($Pattern) Get-Service -ErrorAction SilentlyContinue | Where-Object Name -Match $Pattern | ForEach-Object Name } $Pattern)) {
+    Say "removing $n, left by an earlier run"
+    $old = "$(Get-Dir $n)\logs\error.log"
+    if (Test-Path $old) {
+        $keep = "$(Split-Path $Log)\$n-error.log"
+        Copy-Item $old $keep
+        Say "  its error log is kept: $keep"
+    }
+    Remove-All $n | ForEach-Object { Say "  could not remove $_" }
 }
 
 $Build = (Resolve-Path $Build).Path
@@ -266,15 +439,17 @@ $dir = Get-Dir $Name
 $conf = $dir.Replace('\', '/')
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
+Step 'look at the other services' 100
 $before = Get-Others
 Say "$Name, 127.0.0.1:$port, $dir"
 Say "others: $before"
 
 try {
     # --- make it
+    Step 'make the directory and the service' 200
     New-Item -ItemType Directory $dir | Out-Null
     # Nobody but Administrators and SYSTEM; the account is added below
-    icacls.exe $dir /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+    Invoke-Icacls $dir, '/inheritance:r', '/grant', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F' | Out-Null
     foreach ($d in 'bin', 'app', 'run', 'logs', 'htdocs') { New-Item -ItemType Directory "$dir\$d" | Out-Null }
     Copy-Item "$Build\mod_rb_test.so", "$Build\modrb_host.exe", "$Build\modrb_watch.exe" "$dir\bin"
     Copy-Item "$PSScriptRoot\..\watch\app.rb", "$PSScriptRoot\..\watch\win32.rb" "$dir\bin"
@@ -310,28 +485,31 @@ RubyApp "$conf/bin/main.rb"
 </VirtualHost>
 "@
     $httpd = "$HttpdRoot/bin/httpd.exe"
-    $ErrorActionPreference = 'Continue' # httpd writes to stderr
-    & $httpd -k install -n $Name -f "$conf/httpd.conf" 2>&1 | ForEach-Object { Say "  $_" }
-    sc.exe config $Name obj= "NT SERVICE\$Name" start= demand | Out-Null
+    $ErrorActionPreference = 'Continue'
+    Invoke-Program 60 $httpd '-k', 'install', '-n', $Name, '-f', "$conf/httpd.conf" | ForEach-Object { Say "  $_" }
+    Invoke-Sc 'config', $Name, 'obj=', "NT SERVICE\$Name", 'start=', 'demand' | Out-Null
     $sid = Get-Sid $Name
-    icacls.exe $dir /grant "*${sid}:(OI)(CI)RX" | Out-Null
-    foreach ($d in 'app', 'run', 'logs') { icacls.exe "$dir\$d" /grant "*${sid}:(OI)(CI)M" | Out-Null }
+    Invoke-Icacls $dir, '/grant', "*${sid}:(OI)(CI)RX" | Out-Null
+    foreach ($d in 'app', 'run', 'logs') { Invoke-Icacls "$dir\$d", '/grant', "*${sid}:(OI)(CI)M" | Out-Null }
     # What -k install's look at the config made, as this administrator
     Get-ChildItem "$dir\run", "$dir\logs" | Remove-Item -Recurse -Force
     $since = Get-Date
-    $svc = Get-CimInstance Win32_Service -Filter "Name='$Name'"
+    $svc = Get-Wmi Win32_Service "Name='$Name'"
     if ($svc.StartName -ne "NT SERVICE\$Name") { throw "the service's account is $($svc.StartName)" }
 
     # --- the start
+    Step 'start the service and wait for both apps' 120
     $run = Start-It
     Report 'start: the main app and the virtual host''s app answer' ($run.main -and $run.view)
     if (-not $run.view) { throw 'no app: the rest makes no sense' }
     $v = $run.view
+    Step 'look at the accounts and at who has access' 90
     $tree = Get-Tree $run.parent
     Report 'start: httpd, its child, the watcher and the app run as the virtual account' (Test-Accounts $tree) "$((Get-Pids $tree).Count) processes"
     Report-Access 'start' $run.parent $v
 
     # --- httpd's child killed
+    Step 'kill httpd''s child and wait for the next one' 150
     Stop-Process -Id $tree.httpd[0].ProcessId -Force
     $new = Within 30 { $t = Get-Tree $run.parent; if ($t.httpd.Count -eq 1 -and $t.httpd[0].ProcessId -ne $tree.httpd[0].ProcessId) { $t } }
     $w = Wait-Ready
@@ -340,8 +518,9 @@ RubyApp "$conf/bin/main.rb"
     Report 'crash: the new child has the same account' ($new -and (Test-Accounts $new))
 
     # --- an administrator's restart
+    Step 'restart it and wait for the old processes to go' 240
     $old = Get-Tree $run.parent
-    & $httpd -k restart -n $Name 2>&1 | ForEach-Object { Say "  $_" }
+    Invoke-Program 60 $httpd '-k', 'restart', '-n', $Name | ForEach-Object { Say "  $_" }
     $w = Wait-Ready $v.path
     Report 'restart: the app has a new process and a new socket' ([bool]$w)
     $gone = Within 40 { -not (Get-Alive @($old.httpd[0].ProcessId, $old.watch[0].ProcessId, $old.app[0].ProcessId)) -and (Get-Sockets).Count -eq 1 }
@@ -351,20 +530,29 @@ RubyApp "$conf/bin/main.rb"
     if ($w) { Report-Access 'restart' $run.parent $w }
 
     # --- stops
+    Step 'stop it' 160
     Report-Stop 'stop' $run.parent (Get-Pids $tree)
     Remove-Item "$dir\app\starts"
     Set-Content "$dir\app\plan" 'hang' # its at_exit never ends
+    Step 'start it again, with an app that won''t stop' 120
     $run = Start-It
     Report 'stop: it starts again' ($run.main -and $run.view)
+    Step 'stop it with that app' 160
     Report-Stop 'stop, with an app that won''t' $run.parent (Get-Pids (Get-Tree $run.parent))
-    $bad = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $since } -ErrorAction SilentlyContinue |
-            Where-Object { $_.Level -in 1, 2, 3 -and $_.Message.Contains($Name) })
-    Report 'stop: the service manager has no error or warning about it' (-not $bad) ($bad | ForEach-Object { "$($_.Id) $($_.Message)" } | Select-Object -First 2 | Join-String -Separator ' ')
+    Step 'read the service manager''s events' 60
+    $bad = @(Invoke-Limited 'reading the event log' 50 {
+            param($Since, $Name)
+            Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $Since } -ErrorAction SilentlyContinue |
+                Where-Object { $_.Level -in 1, 2, 3 -and $_.Message.Contains($Name) } | ForEach-Object { "$($_.Id) $($_.Message)" }
+        } $since, $Name)
+    Report 'stop: the service manager has no error or warning about it' (-not $bad) ($bad | Select-Object -First 2 | Join-String -Separator ' ')
 
     # --- httpd's parent killed
     Remove-Item "$dir\app\plan", "$dir\app\starts"
+    Step 'start it a third time' 120
     $run = Start-It
     Report 'killed: it starts again' ($run.main -and $run.view)
+    Step 'kill httpd''s parent and wait for the rest to go' 100
     $pids = Get-Pids (Get-Tree $run.parent)
     Stop-Process -Id $run.parent -Force
     Report-Nothing 'killed: httpd''s parent' $run.parent $pids 60
@@ -383,7 +571,8 @@ RubyApp "$conf/bin/main.rb"
     $ErrorActionPreference = 'Continue'
     $left = @(Remove-All $Name)
     Report 'end: the service, its directory and its account''s profile are removed' (-not $left) ($left -join ', ')
-    $after = Get-Others
+    Step 'look at the other services again' 100
+    $after = try { Get-Others } catch { $_.Exception.Message }
     Report "end: $($Others -join ', ') are as they were" ($after -eq $before) $after
     if ($script:fail) { Say "===== service: $script:fail failed" }
     elseif ($script:pass -ne $Expected) { $script:fail = 1; Say "===== service: $script:pass passed, not $Expected" }

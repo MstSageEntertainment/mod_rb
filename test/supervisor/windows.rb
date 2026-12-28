@@ -131,8 +131,8 @@ test "child" do
     kid = shared.call("watcher a", "watcher b").find { |k,| k == "Process" }
     report("child: the two watchers share the log and httpd's child, which they wait for",
            kinds.call("watcher a", "watcher b") == %w[File Process] && Win32.opened(lists["child"]) { |o| same.call(kid[1], o) }, kinds.call("watcher a", "watcher b").inspect)
-    bad = [["watcher a", "app b"], ["watcher b", "app a"], ["app a", "app b"]].to_h { |x, y| [[x, y], kinds.call(x, y)] }.reject { |_, l| l == ["File"] }
-    report("child: an app shares only the log with the other app and its watcher", bad.empty?, bad.inspect[0, 400])
+    bad = [["watcher a", "app b"], ["watcher b", "app a"], ["app a", "app b"]].to_h { |x, y| [[x, y], kinds.call(x, y)] }.reject { |_, l| l.empty? }
+    report("child: an app shares nothing with the other app and its watcher", bad.empty?, bad.inspect[0, 400])
     # The files: the listener, the socket's file, the log
     both = kinds.call("parent", "watcher a")
     report("child: httpd's parent shares with a watcher that child, its listener, its socket's file and the log", both == %w[File File File Process], both.inspect)
@@ -140,10 +140,10 @@ test "child" do
     # SYNCHRONIZE: it can wait for its end, nothing else
     got = [s.watcher(a), s.watcher(b)].map { |p| Win32.opened(p) { |o| process.select { |_, h, _| same.call(h, o) }.map(&:last) } }
     report("child: httpd's child has one handle to each watcher, only to wait for it", got == [[0x100000], [0x100000]], got.inspect)
-    # FILE_APPEND_DATA without FILE_WRITE_DATA
+    # FILE_APPEND_DATA without FILE_WRITE_DATA; an app writes to its watcher's pipes
     log = shared.call("watcher a", "watcher b").find { |k,| k == "File" }
     rights = ["watcher a", "watcher b", "app a", "app b"].map { |x| held[x].select { |k, h, _| k == "File" && log && same.call(h, log[1]) }.map(&:last) }
-    report("child: a watcher and its app can only append to the log", rights.none?(&:empty?) && rights.flatten.all? { |m| m & 6 == 4 }, rights.inspect)
+    report("child: a watcher can only append to the log, and an app has no handle to it", rights[0, 2].none?(&:empty?) && rights[0, 2].flatten.all? { |m| m & 6 == 4 } && rights[2, 2].all?(&:empty?), rights.inspect)
     held.each_value { |l| l.each { |_, h, _| Win32.CloseHandle(h) } }
   end
 

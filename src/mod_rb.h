@@ -2,14 +2,16 @@
 /* Copyright 2026 MstSage Entertainment */
 
 /*
- * mod_rb - the Apache side's header: config, request records, the queue and
- * the supervisor's state. No Ruby headers here. Everything that touches the
- * Ruby C API lives in rb_vm.c and rb_rack.c, which include rb_internal.h
- * (Ruby's headers first, then this one).
+ * mod_rb - the Apache side's header: the core's header (modrb_core.h), then
+ * httpd's, config, and what only the Apache side calls. No Ruby headers here.
+ * Everything that touches the Ruby C API lives in rb_vm.c and rb_rack.c,
+ * which include rb_internal.h (Ruby's headers first, then modrb_core.h).
  */
 
 #ifndef MOD_RB_H
 #define MOD_RB_H
+
+#include "modrb_core.h"
 
 #include "httpd.h"
 #include "http_config.h"
@@ -17,51 +19,56 @@
 #include "http_protocol.h"
 #include "http_core.h"
 #include "ap_mpm.h"
-#include "apr_strings.h"
-#include "apr_lib.h"
-#include "apr_thread_proc.h"
-#include "apr_thread_mutex.h"
-#include "apr_thread_cond.h"
-#include "apr_queue.h"
-#include "apr_atomic.h"
 #include "util_filter.h"
 #include "apr_buckets.h"
 
-#include "version.h"
-#include "modrb_build.h" /* MODRB_REVISION, written at build time */
-
 extern module AP_MODULE_DECLARE_DATA rb_module;
 
-#define MODRB_THREADS_DEFAULT 4
+/* The core's log levels and statuses are httpd's (per-vhost apps F4s); a
+ * mismatch is an array of size -1. */
+#define MODRB_SAME(name, a, b)                                                 \
+    typedef char modrb_same_##name[(a) == (b) ? 1 : -1]
+MODRB_SAME(emerg, MODRB_LOG_EMERG, APLOG_EMERG);
+MODRB_SAME(alert, MODRB_LOG_ALERT, APLOG_ALERT);
+MODRB_SAME(crit, MODRB_LOG_CRIT, APLOG_CRIT);
+MODRB_SAME(err, MODRB_LOG_ERR, APLOG_ERR);
+MODRB_SAME(warning, MODRB_LOG_WARNING, APLOG_WARNING);
+MODRB_SAME(notice, MODRB_LOG_NOTICE, APLOG_NOTICE);
+MODRB_SAME(info, MODRB_LOG_INFO, APLOG_INFO);
+MODRB_SAME(debug, MODRB_LOG_DEBUG, APLOG_DEBUG);
+MODRB_SAME(line_max, MODRB_LOG_LINE_MAX, MAX_STRING_LEN);
+MODRB_SAME(ok, MODRB_HTTP_OK, HTTP_OK);
+MODRB_SAME(partial, MODRB_HTTP_PARTIAL_CONTENT, HTTP_PARTIAL_CONTENT);
+MODRB_SAME(not_found, MODRB_HTTP_NOT_FOUND, HTTP_NOT_FOUND);
+MODRB_SAME(ise, MODRB_HTTP_INTERNAL_SERVER_ERROR, HTTP_INTERNAL_SERVER_ERROR);
+MODRB_SAME(unavailable, MODRB_HTTP_SERVICE_UNAVAILABLE,
+           HTTP_SERVICE_UNAVAILABLE);
+#undef MODRB_SAME
+
+/* The core's server is httpd's server_rec, and its request's host is the
+ * request_rec: the only conversions between them. */
+static APR_INLINE modrb_srv_t *modrb_srv(server_rec *s) {
+    return (modrb_srv_t *)s;
+}
+
+static APR_INLINE server_rec *modrb_server(modrb_srv_t *s) {
+    return (server_rec *)s;
+}
+
+static APR_INLINE request_rec *modrb_req_r(const modrb_req_t *req) {
+    return req->host;
+}
+
 #define MODRB_THREADS_MAX 256
-#define MODRB_QUEUE_FALLBACK 256
 #define MODRB_TIMEOUT_DEFAULT 30
-#define MODRB_WAIT_TICK apr_time_from_sec(1)
 
-/* Dead workers are replaced at most this often; past it, replacement waits. */
-#define MODRB_RESPAWN_MAX 10
-#define MODRB_RESPAWN_WINDOW_SEC 60
-
-/*
- * Finding 33: the app ended the Ruby VM (an abort_on_exception thread, a
- * thread's SystemExit, fatal, Thread.main.raise). RubyAppAbort restart (the
- * default) gets a new child; past MODRB_ABORT_MAX aborts in the window the
- * app is failed: 503 until httpd is restarted. ignore logs and goes on.
- */
-#define MODRB_ABORT_MAX 5
-#define MODRB_ABORT_WINDOW_SEC 600
 /* worker/event: how long a child ending for the app's restart waits for
  * its other connections before it cuts them. */
 #define MODRB_RECYCLE_WAIT_SEC 30
 
-enum { MODRB_APP_ABORT_RESTART = 0, MODRB_APP_ABORT_IGNORE };
-
 /* Finding 29: RubyStdout / RubyStderr. errorlog (the default) captures the
  * stream into httpd's error log; inherit leaves the child's fd as it is. */
 enum { MODRB_OUTPUT_ERRORLOG = 0, MODRB_OUTPUT_INHERIT };
-
-/* vm->ending */
-enum { MODRB_ENDING_NONE = 0, MODRB_ENDING_RESTART, MODRB_ENDING_FAILED };
 
 #ifdef _WIN32
 /*
@@ -78,8 +85,6 @@ typedef enum {
 AP_DECLARE(void) ap_signal_parent(modrb_signal_parent_e type);
 #endif
 
-struct modrb_worker;
-
 /*
  * One RubyEnv or RubyPassEnv entry. value may be a secret: it is never
  * logged or put into an error message; name, directive and file:line may be.
@@ -93,29 +98,70 @@ typedef struct {
     const char *directive;
     const char *file;
     int line;
+    int passed; /* RubyPassEnv's: never in a process's environment block */
 } modrb_env_t;
 
+/* Why a request for a vhost's app got 503 before anything of it was sent
+ * (app_conn.c), and how often, for the log. One of these per app and httpd
+ * child, all of it through APR's atomics. */
+typedef enum {
+    MODRB_APP_REFUSE_FAILED = 0,
+    MODRB_APP_REFUSE_WAITING,
+    MODRB_APP_REFUSE_WATCHER,
+    MODRB_APP_REFUSE_LOADING,
+    MODRB_APP_REFUSE_CONNECT,
+    MODRB_APP_REFUSALS
+} modrb_app_refusal_t;
+
+typedef struct {
+    volatile apr_uint32_t refused[MODRB_APP_REFUSALS];
+    volatile apr_uint64_t logged[MODRB_APP_REFUSALS];
+    volatile apr_uint32_t watcher_told; /* its end is in the log */
+} modrb_app_notes_t;
+
 /*
- * How RubyApp is loaded, decided at config time by the path's suffix with
- * the same rule as Rack::Builder.parse_file: ending in exactly ".ru"
- * (case-sensitive) is a rackup file, anything else a Ruby file that
- * evaluates to the app.
+ * A vhost app's process as this generation of httpd knows it (app_sup.c, per
+ * vhost apps F6). httpd's children inherit it, or on Windows find it in shared
+ * memory: where the app listens, the token its HELLO wants, and the state,
+ * MODRB_APP_* in watch.h, mapped read-only. The token is a secret: never
+ * logged, never in an argument.
  */
-enum {
-    MODRB_APP_RUBY = 0, /* a Ruby file whose value is the app */
-    MODRB_APP_RACKUP    /* a config.ru, through Rack::Builder.parse_file */
-};
+typedef struct {
+    const char *path;
+    unsigned char token[32];
+    const apr_uint32_t *state;
+    const char *name;    /* in log lines */
+    const server_rec *s; /* its virtual host, whose log they are in */
+    modrb_app_notes_t *notes;
+#ifdef _WIN32
+    HANDLE watcher; /* in httpd's child, only to wait for; NULL: none */
+#endif
+
+    /* For the parent's next start of it. */
+    apr_pool_t *pconf;
+    char **argv;
+    const char *const *env;
+    unsigned char *input; /* host_input.c's layout; holds secrets */
+    apr_size_t input_len;
+} modrb_app_t;
 
 typedef struct {
     const char *app_path;
-    int app_kind; /* MODRB_APP_RUBY or MODRB_APP_RACKUP */
-    int threads;
+    int app_kind;         /* MODRB_APP_RUBY or MODRB_APP_RACKUP */
+    const char *app_file; /* where RubyApp was set */
+    int app_line;
+    int vhost_app; /* a <VirtualHost>'s own RubyApp (per-vhost apps F5b) */
+    const char *program;      /* and modrb_host's path, to run it (F6) */
+    const char *watch;        /* modrb_watch's, which starts that */
+    const modrb_app_t *app;   /* its process, set by post_config */
+    int threads;              /* 0: MODRB_THREADS_DEFAULT */
     apr_array_header_t *env;  /* of modrb_env_t, in config order */
     const char *app_dir;      /* RubyAppDir, absolute; NULL: leave it alone */
     const char *app_dir_file; /* where RubyAppDir was set, for errors */
     int app_dir_line;
     const char *temp_dir; /* RubyTempDir, absolute; NULL: APR's temp dir */
     int app_abort;        /* RubyAppAbort: MODRB_APP_ABORT_* */
+    int app_abort_set;
     int stdout_mode;      /* RubyStdout: MODRB_OUTPUT_* */
     int stderr_mode;      /* RubyStderr: MODRB_OUTPUT_* */
     int output_level;     /* RubyOutputLevel, if output_level_set */
@@ -140,223 +186,90 @@ typedef struct {
      * config time). NULL: none set here (the parent's list applies); a
      * section that sets any replaces it. */
     apr_array_header_t *sendfile_roots;
+    /* The server that list was set in: a vhost's app takes only its own
+     * (per-vhost apps F7). */
+    const server_rec *sendfile_server;
 } modrb_dir_cfg_t;
 
-/*
- * Streaming (step 5a). The worker hands the body over in chunks; the handler
- * may send only once the response is committed: when the body has ended, or
- * (for a finite body) with the first chunk after MODRB_COMMIT_BYTES are
- * queued, or (for any other body) with its first chunk. Until then a failure is
- * still a clean 500 (all or nothing for ordinary pages). Once committed, the
- * worker waits (without the GVL) while MODRB_CHAN_LIMIT bytes are queued and
- * the client hasn't taken them.
- */
-#define MODRB_COMMIT_BYTES (64 * 1024)
-#define MODRB_CHAN_LIMIT (256 * 1024)
+/* This location's RubyInputMemory, resolved. */
+static APR_INLINE apr_off_t modrb_input_limit(const modrb_dir_cfg_t *cfg) {
+    return cfg->input_memory >= 0 ? cfg->input_memory
+                                  : MODRB_INPUT_MEMORY_DEFAULT;
+}
 
-/* One body chunk: malloc'd by the worker, freed by the bucket that sends
- * it (or by whoever drops the channel). */
-typedef struct modrb_chunk {
-    struct modrb_chunk *next;
-    apr_size_t len;
-    char data[];
-} modrb_chunk_t;
+/* mod_rb.c: what both ways to an app share: reading a request's body, the end
+ * of a response that broke after its start, and a file as the response */
+int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in);
+void modrb_pass_broken(request_rec *r, apr_bucket_brigade *bb);
+int modrb_send_file(request_rec *r, apr_file_t *file, apr_off_t len);
 
-typedef struct {
-    apr_thread_t *thread;
-    apr_thread_mutex_t *mutex;
-    apr_thread_cond_t *cond;
-    int ready;
-    int shutdown;
-    server_rec *s;
-    apr_pool_t *pool;
-    int threads;
-    apr_queue_t *queue;
-    const char *app_path;
-    int app_kind;
-    int app_loaded;
-    volatile apr_uint32_t stopping;
-    /* Set while no worker is alive (replacement deferred); clears when one
-     * starts again. Requests are refused at once while it is set. */
-    volatile apr_uint32_t no_workers;
-    /* Worker exits reach the supervisor (the VM thread) through these.
-     * sup_mutex guards exited, n_exited and sup_kick, and is never held
-     * together with a request's mutex or across Ruby. */
-    apr_thread_mutex_t *sup_mutex;
-    apr_thread_cond_t *sup_cond;
-    struct modrb_worker **exited;
-    int n_exited;
-    int sup_kick;
-    /* When the supervisor's current wait ends (0: no time limit), under
-     * sup_mutex: a worker whose request deadline is earlier kicks it. */
-    apr_time_t sup_wake_at;
-    /* Finding 33: RubyAppAbort, and MODRB_ENDING_* once the app has ended
-     * the VM (stopping is set with it). */
-    int app_abort;
-    volatile apr_uint32_t ending;
-} modrb_vm_t;
-
-/*
- * A request body (finding 30), read whole by the handler before the request
- * is queued: in memory up to RubyInputMemory bytes, otherwise in a spool
- * file that is never seen by name again (unlinked at once off Windows,
- * delete-on-close on Windows), so it goes away with its last handle, also
- * when the process dies. Its own unmanaged pool holds both; refs (the
- * request record, and rack.input's Ruby object once one exists) is atomic,
- * and the last release destroys the pool, which closes the file. Written
- * only by the handler before the request is queued, read only by the worker
- * after it is popped (the queue orders the two).
- */
-typedef struct {
-    apr_pool_t *own;
-    volatile apr_uint32_t refs;
-    char *mem;          /* in memory: the bytes (NULL when spooled) */
-    apr_size_t mem_cap; /* allocated for mem */
-    apr_file_t *file;   /* spooled: the file, positioned anywhere */
-    apr_off_t len;      /* the body's length */
-} modrb_input_t;
-
-/*
- * The rendezvous record for one request. It lives in its own pool, not
- * r->pool, because a handler may give up and return while its entry is
- * still queued. refs (handler + queue) is atomic, not under mutex; the last
- * release destroys own. claimed and abandoned are set under mutex: a worker
- * claims only if not abandoned, a handler abandons only if not claimed.
- * The request body is input, with references of its own.
- *
- * Who touches r: a worker that has claimed the request, until it commits
- * (status and headers are final, committed set under mutex); from then on
- * only the handler, which sends the body. After the commit the worker
- * touches only this record (own pool, the chunk channel, s and what), so the
- * handler may return while the worker is still running the app or close.
- */
-typedef struct {
-    apr_pool_t *own;
-    volatile apr_uint32_t refs;
-    apr_pool_t *pool;
-    apr_thread_mutex_t *mutex;
-    apr_thread_cond_t *cond;       /* handler waits: claimed, data, done */
-    apr_thread_cond_t *space_cond; /* worker waits: room in the channel */
-    int claimed;
-    int abandoned;
-    int done; /* the worker is finished; without a commit, a failure (status,
-                 or 0 for 500) */
-    request_rec *r;
-    server_rec *s;        /* r->server, usable after the commit */
-    const char *what;     /* "METHOD /uri" in own, for logs after the commit */
-    modrb_input_t *input; /* the request body; released with the record */
-    int status;
-    apr_time_t queued; /* the whole body was here; RubyTimeout starts */
-    /* The chunk channel, all under mutex. */
-    modrb_chunk_t *head;
-    modrb_chunk_t *tail;
-    apr_size_t queued_bytes;
-    apr_size_t want; /* the size of the chunk the worker waits to queue */
-    int committed;   /* status and headers final; the handler may send */
-    int eof;         /* the body has ended (set with or after committed) */
-    int broken;      /* failed after the commit: the handler truncates */
-    int client_gone; /* sending failed: the worker's next chunk raises */
-    int wake;        /* modrb_chan_unblock: end the worker's space wait */
-    int flush; /* step 5b: the app flushed; the handler passes a FLUSH even
-                  with nothing queued, so the headers go out */
-    /* Step 5c: the response body is this file (to_path or X-Sendfile under
-     * RubySendfileRoot), opened in r->pool by the worker before the commit,
-     * which then commits with eof; the handler sends it with file buckets.
-     * NULL: the body came through the channel. */
-    apr_file_t *file;
-    apr_off_t file_len;
-} modrb_req_t;
-
-/*
- * Why a request was answered 503 without reaching the app. Refusals are
- * logged at most once per MODRB_RESPAWN_WINDOW_SEC per reason, with a count
- * (finding 16); the rest are counted and flushed later.
- */
-typedef enum {
-    MODRB_REFUSE_NONE = 0,
-    MODRB_REFUSE_NO_APP,     /* no app loaded */
-    MODRB_REFUSE_NO_WORKERS, /* no live worker (replacement deferred) */
-    MODRB_REFUSE_STOPPING,   /* the VM is stopping */
-    MODRB_REFUSE_FAILED,     /* the app aborted too often (finding 33);
-                                logged per request at debug only */
-    MODRB_REFUSE_COUNT
-} modrb_refusal_t;
-
-/* req_queue.c: request records and the queue (Apache side) */
-void modrb_vm_set(modrb_vm_t *vm);
-apr_status_t modrb_vm_submit(modrb_req_t *req, modrb_refusal_t *why);
-modrb_refusal_t modrb_vm_refusal(void);
-modrb_refusal_t modrb_vm_unavailable(void);
-void modrb_refusal_note(server_rec *s, modrb_refusal_t why);
-void modrb_refusals_flush(server_rec *s, modrb_refusal_t why, const char *when);
-void modrb_refusals_flush_all(server_rec *s);
-void modrb_vm_drain(modrb_vm_t *vm, int status);
-modrb_req_t *modrb_req_create(request_rec *r);
-void modrb_req_release(modrb_req_t *req);
-
-/* req_queue.c: request bodies (plain C; any thread) */
-modrb_input_t *modrb_input_create(void);
-void modrb_input_retain(modrb_input_t *in);
-void modrb_input_release(modrb_input_t *in);
-apr_status_t modrb_input_read(modrb_input_t *in, apr_off_t pos, char *dst,
-                              apr_size_t n, apr_size_t *got);
-
-/* req_queue.c: the chunk channel (plain C; any thread, req->mutex inside) */
-typedef enum {
-    MODRB_PUT_OK = 0,
-    MODRB_PUT_GONE /* the client went away; the chunk was not queued */
-} modrb_put_t;
-
-modrb_chunk_t *modrb_chunk_new(const char *data, apr_size_t len);
-modrb_put_t modrb_chan_put(modrb_req_t *req, modrb_chunk_t *c);
-int modrb_chan_has_room(modrb_req_t *req, apr_size_t len);
-void *modrb_chan_wait_room(void *data);
-void modrb_chan_unblock(void *data);
-void modrb_chan_commit(modrb_req_t *req, int status, int eof);
-void modrb_chan_end(modrb_req_t *req);
-void modrb_chan_flush(modrb_req_t *req);
-void modrb_chan_free(modrb_chunk_t *c);
+/* app_conn.c: a request for a vhost's own app (per-vhost apps F7; plain C, no
+ * Ruby). app: NULL if it has no process. */
+int modrb_app_handler(request_rec *r, const modrb_dir_cfg_t *dcfg,
+                      const modrb_app_t *app);
 
 /* mod_rb.c: a file response under RubySendfileRoot (step 5c; plain C, no
  * Ruby, so the worker calls it without the GVL; it uses r->pool, which the
  * worker owns until the commit) */
-typedef enum {
-    MODRB_FILE_OK = 0,
-    MODRB_FILE_RELATIVE,    /* not an absolute path */
-    MODRB_FILE_NOT_FOUND,   /* no such file (or a path component is missing) */
-    MODRB_FILE_NOT_REGULAR, /* a directory, device, pipe... */
-    MODRB_FILE_OUTSIDE,     /* its name or final path is under no root */
-    MODRB_FILE_ERROR        /* anything else; see rv */
-} modrb_file_rc_t;
-
 modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
                                 const char *path, apr_file_t **fp,
                                 apr_off_t *len, apr_status_t *rv);
-const char *modrb_file_rc_text(modrb_file_rc_t rc);
+
+/* req_view.c: the request view, built by the handler */
+void modrb_reqview_build(request_rec *r, modrb_req_t *req);
+
+/* mod_rb.c: are these one variable (on Windows Path and PATH are)? */
+int modrb_env_name_eq(const char *a, const char *b);
+
+/* app_proc.c: the programs and the environment of a vhost app's process
+ * (per-vhost apps F6; plain C, no Ruby) */
+#ifdef _WIN32
+#define MODRB_HOST_PROGRAM "modrb_host.exe"
+#define MODRB_WATCH_PROGRAM "modrb_watch.exe"
+#else
+#define MODRB_HOST_PROGRAM "modrb_host"
+#define MODRB_WATCH_PROGRAM "modrb_watch"
+#endif
+const char *modrb_app_program(apr_pool_t *p, const char *name,
+                              const char **program);
+const char *const *modrb_app_environ(apr_pool_t *p, const modrb_srv_cfg_t *cfg);
+
+/* app_sup.c, app_sup_linux.c, app_sup_win.c: httpd's parent starts and watches
+ * those processes (per-vhost apps F6; plain C, no Ruby) */
+#if defined(__linux__) || defined(_WIN32)
+#define MODRB_SUPERVISOR 1
+int modrb_sup_post_config(apr_pool_t *pconf, apr_pool_t *plog,
+                          apr_pool_t *ptemp, server_rec *main);
+#endif
+#ifdef __linux__
+int modrb_sup_monitor(apr_pool_t *p, server_rec *s);
+void modrb_sup_child_init(void);
+#endif
+#ifdef _WIN32
+void modrb_sup_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
+                            int slot, mpm_child_status state);
+#endif
 
 /* app_abort.c: the app abort counter and the child's restart (finding 33;
  * plain C, no Ruby) */
 int modrb_abort_post_config(apr_pool_t *pconf, apr_pool_t *ptemp,
                             server_rec *s);
 int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s);
-int modrb_abort_failed(void);
-int modrb_abort_record(server_rec *s, int *n);
-void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild);
+#ifdef _WIN32
+/* In httpd's parent, as a restart begins: did mod_rb ask for it? */
+int modrb_abort_asked(server_rec *s);
+#endif
 #ifndef _WIN32
 void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
                               int slot, mpm_child_status state);
+/* Its hooks: the one above, and those that count a child's connections. */
+void modrb_abort_hooks(void);
 #endif
 /* Finding 18, mpm_winnt (no-ops elsewhere): a crash ends the child with
  * APEXIT_CHILDSICK, not the CRT's 3, so httpd starts a new one. _process
  * (SIGABRT) once in child_init; _thread (SEGV, ILL, FPE) on the VM thread
- * before ruby_init and on each worker. */
+ * before ruby_init and on each worker (modrb_core.h). */
 void modrb_crash_guard_process(void);
-void modrb_crash_guard_thread(void);
-
-/* mod_rb.c (finding 51): takes the handle APR caches for the calling worker
- * thread, so it is closed when the thread ends (Windows; no-op on Unix).
- * Plain C, called once at the start of each worker thread. */
-void modrb_worker_thread_mark(void);
 
 /* output.c: the app's stdout and stderr into the error log (finding 29;
  * plain C, no Ruby). child_init calls it before the VM thread exists; the
@@ -364,10 +277,5 @@ void modrb_worker_thread_mark(void);
 void modrb_output_child_init(apr_pool_t *pchild, server_rec *s,
                              const modrb_srv_cfg_t *cfg);
 void modrb_output_drain(void);
-
-/* rb_vm.c: the Ruby VM thread, as the Apache side calls it */
-void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
-                    int app_kind, int threads, int app_abort);
-void modrb_log_versions(server_rec *s);
 
 #endif

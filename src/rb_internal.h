@@ -4,7 +4,9 @@
 /*
  * mod_rb - the Ruby side's internal header. Only rb_vm.c and rb_rack.c
  * include it: everything that touches the Ruby C API lives in those two
- * files. The Apache side (mod_rb.c, req_queue.c) includes mod_rb.h alone.
+ * files. The Apache side (mod_rb.c, req_view.c, ...) includes mod_rb.h alone.
+ * Since per-vhost apps F4s the Ruby side sees the core's header only
+ * (modrb_core.h: APR, no httpd header), so the app process can compile it.
  */
 
 #ifndef MODRB_RB_INTERNAL_H
@@ -29,7 +31,7 @@
 #undef strcasecmp
 #undef strncasecmp
 
-#include "mod_rb.h"
+#include "modrb_core.h"
 
 /*
  * A worker's request deadline (step 5a), in place of Timeout.timeout: before
@@ -84,7 +86,7 @@ typedef struct {
 
 /* rb_vm.c */
 extern VALUE modrb_eTimeout; /* ModRb::Timeout < Timeout::Error */
-void modrb_log_exception(server_rec *s, const char *what);
+void modrb_log_exception(modrb_srv_t *s, const char *what);
 VALUE modrb_protect(VALUE (*func)(VALUE), VALUE arg, int *state);
 void modrb_deadline_set(modrb_vm_t *vm, modrb_deadline_t *dl, apr_time_t at,
                         int idle, int secs);

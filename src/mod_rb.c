@@ -11,9 +11,10 @@
 /* MultiByteToWideChar, SecureZeroMemory, GetFinalPathNameByHandleW */
 #include <windows.h>
 #else
-#include <fcntl.h>  /* fcntl, O_NONBLOCK */
-#include <limits.h> /* PATH_MAX */
-#include <unistd.h> /* readlink */
+#include <fcntl.h>      /* fcntl, O_NONBLOCK */
+#include <limits.h>     /* PATH_MAX */
+#include <unistd.h>     /* readlink */
+#include "mpm_common.h" /* ap_hook_monitor */
 #endif
 #include <errno.h>  /* EILSEQ, errno */
 #include <stddef.h> /* offsetof */
@@ -52,6 +53,9 @@ static void *modrb_merge_dir_cfg(apr_pool_t *p, void *basev, void *addv) {
      * an inner location can narrow it (step 5c). */
     merged->sendfile_roots = add->sendfile_roots != NULL ? add->sendfile_roots
                                                          : base->sendfile_roots;
+    merged->sendfile_server = add->sendfile_roots != NULL
+                                  ? add->sendfile_server
+                                  : base->sendfile_server;
 
     return merged;
 }
@@ -60,10 +64,137 @@ static void *modrb_create_srv_cfg(apr_pool_t *p, server_rec *s) {
     return apr_pcalloc(p, sizeof(modrb_srv_cfg_t));
 }
 
+/*
+ * Per-vhost apps, finding 5b: a <VirtualHost> with a RubyApp has an app of
+ * its own, in a process of its own; one without uses the main config's app
+ * and its settings. The vhost's app takes RubyThreads, RubyTempDir,
+ * RubyAppAbort and RubyOutputLevel from the main config unless it sets them;
+ * never the environment or RubyAppDir, which belong to the other app. Its
+ * RubyAppDir defaults to the directory of its RubyApp file.
+ */
+static void *modrb_merge_srv_cfg(apr_pool_t *p, void *basev, void *addv) {
+    const modrb_srv_cfg_t *base = basev;
+    const modrb_srv_cfg_t *add = addv;
+    modrb_srv_cfg_t *merged;
+
+    if (add->app_path == NULL) {
+        return basev;
+    }
+
+    merged = apr_pmemdup(p, add, sizeof(*add));
+    merged->vhost_app = 1;
+
+    if (add->threads == 0) {
+        merged->threads = base->threads;
+    }
+    if (add->temp_dir == NULL) {
+        merged->temp_dir = base->temp_dir;
+    }
+    if (!add->app_abort_set) {
+        merged->app_abort = base->app_abort;
+        merged->app_abort_set = base->app_abort_set;
+    }
+    if (!add->output_level_set) {
+        merged->output_level = base->output_level;
+        merged->output_level_set = base->output_level_set;
+    }
+
+    if (add->app_dir == NULL) {
+        char *dir = ap_make_dirstr_parent(p, add->app_path);
+        apr_size_t n = strlen(dir);
+
+        /* Without the last slash, but "/" and "C:/" keep it */
+        if (n > 1 && dir[n - 1] == '/' && dir[n - 2] != ':') {
+            dir[n - 1] = '\0';
+        }
+        merged->app_dir = dir;
+        merged->app_dir_file = add->app_file;
+        merged->app_dir_line = add->app_line;
+    }
+
+    return merged;
+}
+
+/* The <VirtualHost> section a line of the config tree stands in, or NULL. */
+static const ap_directive_t *modrb_vhost_of(const ap_directive_t *line) {
+    while (line != NULL && strcasecmp(line->directive, "<VirtualHost") != 0) {
+        line = line->parent;
+    }
+
+    return line;
+}
+
+/* The section has a RubyApp. <IfModule> and the like are already replaced by
+ * their contents, and other sections don't take one, so its own lines are
+ * enough. */
+static int modrb_vhost_has_app(const ap_directive_t *vhost) {
+    const ap_directive_t *line;
+
+    for (line = vhost->first_child; line != NULL; line = line->next) {
+        if (strcasecmp(line->directive, "RubyApp") == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int modrb_any_vhost_app(void) {
+    const ap_directive_t *line;
+
+    for (line = ap_conftree; line != NULL; line = line->next) {
+        if (strcasecmp(line->directive, "<VirtualHost") == 0 &&
+            modrb_vhost_has_app(line)) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * The context of the directives that set up an app's process: the main config
+ * or a <VirtualHost> with its own RubyApp, which may come after the line.
+ * Anywhere else in a <VirtualHost> they would do nothing.
+ */
+static const char *modrb_check_app_context(cmd_parms *cmd) {
+    const char *err = ap_check_cmd_context(cmd, NOT_IN_DIR_CONTEXT);
+    const ap_directive_t *vhost;
+
+    if (err != NULL || !cmd->server->is_virtual) {
+        return err;
+    }
+
+    vhost = modrb_vhost_of(cmd->directive);
+    if (vhost == NULL || !modrb_vhost_has_app(vhost)) {
+        return apr_pstrcat(cmd->pool, cmd->cmd->name,
+                           ": in a <VirtualHost> it needs a RubyApp in the "
+                           "same <VirtualHost> (it sets up that app's own "
+                           "process)",
+                           NULL);
+    }
+
+    return NULL;
+}
+
+/* A program that a vhost's app needs, or the error for its RubyApp line. */
+static const char *modrb_vhost_program(cmd_parms *cmd, const char *name,
+                                       const char **program) {
+    const char *err = modrb_app_program(cmd->pool, name, program);
+
+    return err == NULL
+               ? NULL
+               : apr_pstrcat(cmd->pool, "RubyApp: in a <VirtualHost> it needs ",
+                             name,
+                             " beside the module (cmake --install puts it "
+                             "there): ",
+                             err, NULL);
+}
+
 static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
                                  const char *path) {
     modrb_srv_cfg_t *cfg;
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = ap_check_cmd_context(cmd, NOT_IN_DIR_CONTEXT);
 
     if (err != NULL) {
         return err;
@@ -74,6 +205,22 @@ static const char *modrb_set_app(cmd_parms *cmd, void *dummy,
     cfg->app_path = ap_server_root_relative(cmd->pool, path);
     if (cfg->app_path == NULL) {
         return apr_pstrcat(cmd->pool, "RubyApp: invalid path ", path, NULL);
+    }
+
+    cfg->app_file = cmd->directive->filename;
+    cfg->app_line = cmd->directive->line_num;
+
+    /* Its app runs in modrb_host; the main config's, in httpd's children. */
+    if (cmd->server->is_virtual) {
+        err = modrb_vhost_program(cmd, MODRB_HOST_PROGRAM, &cfg->program);
+#ifdef MODRB_SUPERVISOR
+        if (err == NULL) {
+            err = modrb_vhost_program(cmd, MODRB_WATCH_PROGRAM, &cfg->watch);
+        }
+#endif
+        if (err != NULL) {
+            return err;
+        }
     }
 
     /* Rack's own rule (Rack::Builder.parse_file): exactly ".ru". */
@@ -214,7 +361,7 @@ static const char *modrb_set_threads(cmd_parms *cmd, void *dummy,
     modrb_srv_cfg_t *cfg;
     char *end;
     long n;
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = modrb_check_app_context(cmd);
 
     if (err != NULL) {
         return err;
@@ -236,8 +383,9 @@ static const char *modrb_set_threads(cmd_parms *cmd, void *dummy,
 
 /*
  * RubyEnv and RubyPassEnv: environment variables set in the child before
- * the Ruby VM starts (modrb_env_apply). Server config only: ENV belongs to
- * the whole process, so a per-vhost value could not be honoured.
+ * the Ruby VM starts (modrb_env_apply). ENV belongs to the whole process, so
+ * they go with an app: in the main config, or in a <VirtualHost> with its own
+ * RubyApp, for that app's process. Neither gets the other's.
  *
  * Values may be secrets. They are never logged and never put into an error
  * message. Finding 48: nor are names, since httpd expands ${...} before
@@ -262,7 +410,7 @@ static int modrb_env_name_ok(const char *name) {
     return 1;
 }
 
-static int modrb_env_name_eq(const char *a, const char *b) {
+int modrb_env_name_eq(const char *a, const char *b) {
 #ifdef _WIN32
     return strcasecmp(a, b) == 0; /* Path and PATH are one variable */
 #else
@@ -270,8 +418,33 @@ static int modrb_env_name_eq(const char *a, const char *b) {
 #endif
 }
 
+#ifdef _WIN32
+/*
+ * Finding 53: the CRT's _wputenv_s, which modrb_env_set uses in the child, ends
+ * the process if a name or a value has _MAX_ENV (32,767) or more UTF-16 code
+ * units (ucrt, putenv.cpp). Such a child died as it started, without a line in
+ * the log, and httpd started the next one at once.
+ */
+#define MODRB_ENV_UNITS_MAX (_MAX_ENV - 1)
+
+/* What isn't UTF-8 has no length here; the child reports it. */
+static int modrb_env_too_long(const char *s) {
+    /* The count includes the NUL. */
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0) >
+           MODRB_ENV_UNITS_MAX + 1;
+}
+#endif
+
+#ifdef __linux__
+/* The longest "NAME=value" a process can be started with, its NUL included
+ * (MAX_ARG_STRLEN with pages of 4 KiB): RubyEnv's variables are in the
+ * environment block of a vhost app's process. */
+#define MODRB_ENV_BYTES_MAX 131072
+#endif
+
+/* passed: from RubyPassEnv. */
 static const char *modrb_env_add(cmd_parms *cmd, const char *name,
-                                 const char *value) {
+                                 const char *value, int passed) {
     modrb_srv_cfg_t *cfg =
         ap_get_module_config(cmd->server->module_config, &rb_module);
     const char *what = cmd->cmd->name;
@@ -293,6 +466,26 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
                             what);
     }
 
+#ifdef _WIN32
+    if (modrb_env_too_long(name) || modrb_env_too_long(value)) {
+        return apr_psprintf(cmd->pool,
+                            "%s: the %s is too long (Windows takes at most %d "
+                            "UTF-16 code units)",
+                            what, modrb_env_too_long(name) ? "name" : "value",
+                            MODRB_ENV_UNITS_MAX);
+    }
+#endif
+#ifdef __linux__
+    if (!passed && cmd->server->is_virtual &&
+        strlen(name) + 1 + strlen(value) + 1 > MODRB_ENV_BYTES_MAX) {
+        return apr_psprintf(cmd->pool,
+                            "%s: the variable is too long: in a <VirtualHost> "
+                            "NAME=value may have at most %d bytes (Linux "
+                            "starts no process with a longer one)",
+                            what, MODRB_ENV_BYTES_MAX - 1);
+    }
+#endif
+
     if (cfg->env == NULL) {
         cfg->env = apr_array_make(cmd->pool, 8, sizeof(modrb_env_t));
     }
@@ -313,6 +506,7 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
     e->directive = what;
     e->file = cmd->directive != NULL ? cmd->directive->filename : "?";
     e->line = cmd->directive != NULL ? cmd->directive->line_num : 0;
+    e->passed = passed;
 
     return NULL;
 }
@@ -326,7 +520,7 @@ static const char *modrb_env_add(cmd_parms *cmd, const char *name,
  */
 static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
                                  const char *value) {
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = modrb_check_app_context(cmd);
     const char *open;
 
     if (err != NULL) {
@@ -341,7 +535,170 @@ static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
                             "environment variable? httpd names it in AH00111)");
     }
 
-    return modrb_env_add(cmd, name, value);
+    return modrb_env_add(cmd, name, value, 0);
+}
+
+/*
+ * Where a source was last set. httpd's Define names are global, so a vhost
+ * whose own Define or .env file lacks a name would silently get the value
+ * another vhost gave it: one app's secret in another app. httpd keeps no
+ * trace of a Define, so mod_rb has Define and UnDefine entries of its own
+ * (httpd runs every module's entry for a line). They record the place, and
+ * leave a marker in the config tree, the only way to learn the enclosing
+ * <VirtualHost>: httpd doesn't say it while it reads. modrb_pre_config takes
+ * the markers out again before httpd runs the tree. The record is used and
+ * dropped while the config is processed.
+ *
+ * It is an apr_table for its comparison, the one httpd's own table of values
+ * uses: "Define db_pass" replaces the value of DB_PASS. The table never looks
+ * into its values, so they are modrb_origin_t.
+ */
+typedef struct {
+    const char *file;
+    int line;
+    int placed;                  /* 0: no marker, the section is unknown */
+    const ap_directive_t *vhost; /* if placed; NULL: the main config */
+} modrb_origin_t;
+
+static apr_table_t *modrb_origins;
+static const char modrb_mark_name[] = "Define"; /* compared by address */
+
+/* The record must start empty at each read, also where the module stays
+ * loaded between them. */
+static apr_status_t modrb_origins_drop(void *dummy) {
+    modrb_origins = NULL;
+    return APR_SUCCESS;
+}
+
+/* Core's own entry, for a caller that found mod_rb's in its place. */
+static const command_rec *modrb_core_cmd(const char *name) {
+    module *core = ap_find_linked_module("core.c");
+
+    return core != NULL ? ap_find_command_in_modules(name, &core) : NULL;
+}
+
+/* A .htaccess file: read on a request thread, where core refuses both. */
+static int modrb_in_htaccess(const cmd_parms *cmd) {
+    return cmd->pool == cmd->temp_pool;
+}
+
+static void modrb_origin_set(cmd_parms *cmd, ap_directive_t **tree,
+                             const char *name) {
+    modrb_origin_t *origin;
+    ap_directive_t *mark;
+
+    if (modrb_origins == NULL) {
+        modrb_origins = apr_table_make(cmd->pool, 16);
+        apr_pool_cleanup_register(cmd->pool, NULL, modrb_origins_drop,
+                                  apr_pool_cleanup_null);
+    }
+
+    /* The end of the lines that replace this one; a DotEnv line calls here
+     * once for each name, and one marker is enough. */
+    for (mark = NULL; tree != NULL && *tree != NULL; tree = &(*tree)->next) {
+        mark = *tree;
+    }
+
+    if (mark != NULL && mark->directive == modrb_mark_name) {
+        origin = mark->data;
+    } else {
+        origin = apr_pcalloc(cmd->pool, sizeof(*origin));
+        origin->file = cmd->config_file->name;
+        origin->line = cmd->config_file->line_number;
+
+        if (tree != NULL) {
+            mark = apr_pcalloc(cmd->pool, sizeof(*mark));
+            mark->directive = modrb_mark_name;
+            mark->args = "";
+            mark->filename = origin->file;
+            mark->line_num = origin->line;
+            mark->data = origin;
+            *tree = mark;
+        }
+    }
+
+    apr_table_setn(modrb_origins, apr_pstrdup(cmd->pool, name),
+                   (const char *)origin);
+}
+
+/*
+ * Define NAME [VALUE]. httpd calls this beside core's entry, with the place
+ * for the marker. mod_dotenv calls Define itself, for each line of its file,
+ * and finds this entry first, so there it must do core's part too. An older
+ * mod_dotenv passes NULL for the place; and only while the config is read
+ * (no cmd->directive yet) is it a place in the tree at all.
+ */
+static const char *modrb_define_read(cmd_parms *cmd, void *mconfig,
+                                     const char *name, const char *value) {
+    const command_rec *core;
+
+    /* Without a value, a Define leaves the one the name has (core.c,
+     * set_define), so where that came from doesn't change either. */
+    if (value != NULL && !modrb_in_htaccess(cmd)) {
+        modrb_origin_set(cmd, cmd->directive == NULL ? mconfig : NULL, name);
+    }
+
+    if (strcasecmp(cmd->cmd->name, "Define") == 0) {
+        return NULL;
+    }
+
+    core = modrb_core_cmd("Define");
+
+    return core != NULL ? core->AP_TAKE2(cmd, NULL, name, value)
+                        : "mod_rb: cannot locate the core Define directive";
+}
+
+static const char *modrb_undefine_read(cmd_parms *cmd, void *mconfig,
+                                       const char *name) {
+    const command_rec *core;
+
+    if (modrb_origins != NULL && !modrb_in_htaccess(cmd)) {
+        apr_table_unset(modrb_origins, name);
+    }
+
+    if (strcasecmp(cmd->cmd->name, "UnDefine") == 0) {
+        return NULL;
+    }
+
+    core = modrb_core_cmd("UnDefine");
+
+    return core != NULL ? core->AP_TAKE1(cmd, NULL, name)
+                        : "mod_rb: cannot locate the core UnDefine directive";
+}
+
+/* Take the markers out of the tree, each origin keeping its section. */
+static void modrb_marks_take(ap_directive_t **link) {
+    while (*link != NULL) {
+        ap_directive_t *line = *link;
+
+        if (line->directive == modrb_mark_name) {
+            modrb_origin_t *origin = line->data;
+
+            origin->placed = 1;
+            origin->vhost = modrb_vhost_of(line->parent);
+            *link = line->next;
+            continue;
+        }
+
+        modrb_marks_take(&line->first_child);
+        link = &line->next;
+    }
+}
+
+/* The whole config is read, nothing of it has run yet. */
+static int modrb_pre_config(apr_pool_t *pconf, apr_pool_t *plog,
+                            apr_pool_t *ptemp) {
+    modrb_marks_take(&ap_conftree);
+
+    return OK;
+}
+
+/* The config has run; the record's work is done. */
+static int modrb_check_config(apr_pool_t *pconf, apr_pool_t *plog,
+                              apr_pool_t *ptemp, server_rec *s) {
+    modrb_origins = NULL;
+
+    return OK;
 }
 
 /*
@@ -351,6 +708,45 @@ static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
  * through the config line, so spaces, quotes and backslashes survive and no
  * config dump shows it.
  *
+ * When it is looked up: httpd first reads the whole config, running Define,
+ * DotEnv and every other EXEC_ON_READ directive as it goes, then walks what
+ * it read and runs the rest. In the walk a Define's last value is the only
+ * one left. In the main config that is what a line gets, as always. In a
+ * <VirtualHost> it would hand one virtual host's secret to another that uses
+ * the same source name, so there a line gets the value its source had at that
+ * line, and only if no other <VirtualHost> set it (modrb_origin_check). In a
+ * config where a <VirtualHost> has an app, both rules hold for the main
+ * config's lines too: a value that would change after the line is an error.
+ * The command table therefore has RubyPassEnv twice:
+ * modrb_pass_env_read runs while the config is read, looks the value up and
+ * puts the line into the config tree with the value attached; modrb_pass_env
+ * runs in the walk, where the server is known.
+ *
+ * Every error comes from the walk, in httpd's order and with its AH00526, so
+ * both entries take RAW_ARGS: httpd checks an argument count itself, in both
+ * passes, and would report it from the first.
+ */
+static const char *modrb_pass_env_args(cmd_parms *cmd, const char *args,
+                                       const char **name, const char **source) {
+    *name = ap_getword_conf(cmd->pool, &args);
+    *source = ap_getword_conf(cmd->pool, &args);
+
+    /* As httpd's TAKE12 (config.c, invoke_cmd) */
+    if (**name == '\0' || *args != '\0') {
+        return apr_pstrcat(cmd->pool, cmd->cmd->name, " takes 1-2 arguments, ",
+                           cmd->cmd->errmsg, NULL);
+    }
+
+    if (**source == '\0') {
+        *source = *name;
+    }
+
+    return NULL;
+}
+
+/*
+ * The source's value now, or an error.
+ *
  * Finding 45: httpd expands ${...} on the line before mod_rb sees it, so a
  * source mistyped as ${SOURCE} arrives here as the value itself. So these
  * errors don't echo the arguments (httpd's AH00526 gives file and line),
@@ -359,19 +755,9 @@ static const char *modrb_set_env(cmd_parms *cmd, void *dummy, const char *name,
  * Define (and mod_dotenv, through core's Define) always records the name
  * in ap_server_config_defines; ap_resolve_env falls back to getenv.
  */
-static const char *modrb_pass_env(cmd_parms *cmd, void *dummy, const char *name,
-                                  const char *source) {
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+static const char *modrb_pass_env_value(cmd_parms *cmd, const char *source,
+                                        const char **value) {
     const char *ref;
-    const char *value;
-
-    if (err != NULL) {
-        return err;
-    }
-
-    if (source == NULL) {
-        source = name;
-    }
 
     if (*source == '\0' || strpbrk(source, ":{}$") != NULL) {
         return "RubyPassEnv: the source must be a name, non-empty and with "
@@ -386,15 +772,181 @@ static const char *modrb_pass_env(cmd_parms *cmd, void *dummy, const char *name,
     }
 
     ref = apr_pstrcat(cmd->temp_pool, "${", source, "}", NULL);
-    value = ap_resolve_env(cmd->temp_pool, ref);
+    *value = ap_resolve_env(cmd->temp_pool, ref);
 
-    if (value == NULL || strcmp(value, ref) == 0) {
+    if (*value == NULL || strcmp(*value, ref) == 0) {
         /* A Define without a value: httpd leaves ${source} in place */
         return "RubyPassEnv: the source has no value (a Define without "
                "one?)";
     }
 
-    return modrb_env_add(cmd, name, value);
+    return NULL;
+}
+
+/* A RubyPassEnv line's source, as it was at that line (its data). */
+typedef struct {
+    const char *value;
+    const modrb_origin_t *origin; /* NULL: httpd's environment, -D, or a
+                                     Define from before mod_rb was loaded */
+} modrb_source_t;
+
+/*
+ * While the config is read: mconfig is where httpd takes the lines that
+ * replace this one (as <IfModule> gives its contents). data stays NULL on any
+ * error: the walk finds it again and reports it.
+ */
+static const char *modrb_pass_env_read(cmd_parms *cmd, void *mconfig,
+                                       const char *args) {
+    ap_directive_t *line = apr_pcalloc(cmd->pool, sizeof(*line));
+    const char *name;
+    const char *source;
+    const char *value;
+
+    line->directive = cmd->cmd->name;
+    line->args = apr_pstrdup(cmd->pool, args);
+    line->filename = cmd->config_file->name;
+    line->line_num = cmd->config_file->line_number;
+    *(ap_directive_t **)mconfig = line;
+
+    /* A .htaccess file (read on a request thread): the walk refuses it */
+    if (modrb_in_htaccess(cmd)) {
+        return NULL;
+    }
+
+    if (modrb_pass_env_args(cmd, args, &name, &source) == NULL) {
+        /* For a Define without a value httpd logs the warning AH00111. The
+         * walk's lookup does that, so not here too. */
+        int level = ap_default_loglevel;
+        const char *err;
+
+        ap_default_loglevel = APLOG_ERR;
+        err = modrb_pass_env_value(cmd, source, &value);
+        ap_default_loglevel = level;
+
+        if (err == NULL) {
+            modrb_source_t *was = apr_pcalloc(cmd->pool, sizeof(*was));
+
+            was->value = apr_pstrdup(cmd->pool, value);
+            if (modrb_origins != NULL) {
+                was->origin = (const modrb_origin_t *)apr_table_get(
+                    modrb_origins, source);
+            }
+            line->data = was;
+        }
+    }
+
+    return NULL;
+}
+
+/* The source was not set for another <VirtualHost> than the line's. Names
+ * neither: a name may be a mistyped ${SECRET} (finding 48). */
+static const char *modrb_origin_check(cmd_parms *cmd,
+                                      const modrb_origin_t *origin) {
+    const ap_directive_t *vhost = modrb_vhost_of(cmd->directive);
+
+    if (origin == NULL) {
+        return NULL;
+    }
+
+    if (!origin->placed) {
+        return apr_psprintf(cmd->pool,
+                            "RubyPassEnv: update mod_dotenv: this one doesn't "
+                            "tell which <VirtualHost> its line at %s:%d, "
+                            "which set the source, stands in",
+                            origin->file, origin->line);
+    }
+
+    if (origin->vhost == NULL || origin->vhost == vhost) {
+        return NULL;
+    }
+
+    if (vhost == NULL) {
+        return apr_psprintf(cmd->pool,
+                            "RubyPassEnv: the source was set inside a "
+                            "<VirtualHost>, at %s:%d; set it in the main "
+                            "config, before this line",
+                            origin->file, origin->line);
+    }
+
+    return apr_psprintf(cmd->pool,
+                        "RubyPassEnv: the source was set for another "
+                        "<VirtualHost>, at %s:%d; set it in this one, or in "
+                        "the main config if both apps should have it",
+                        origin->file, origin->line);
+}
+
+/* A line of the main config, in a config where a <VirtualHost> has an app:
+ * now is the value it would get, was the one its source had at the line. */
+static const char *modrb_main_source_check(cmd_parms *cmd, const char *source,
+                                           const modrb_source_t *was,
+                                           const char *now) {
+    const modrb_origin_t *last = NULL;
+
+    if (was != NULL && strcmp(was->value, now) == 0) {
+        return modrb_origin_check(cmd, was->origin);
+    }
+
+    if (modrb_origins != NULL) {
+        last = (const modrb_origin_t *)apr_table_get(modrb_origins, source);
+    }
+
+    return apr_psprintf(cmd->pool,
+                        "RubyPassEnv: a <VirtualHost> here has its own "
+                        "RubyApp, so the source must have its value before "
+                        "this line and keep it%s",
+                        last == NULL
+                            ? ""
+                            : apr_psprintf(cmd->pool, "; it was set at %s:%d",
+                                           last->file, last->line));
+}
+
+static const char *modrb_pass_env(cmd_parms *cmd, void *dummy,
+                                  const char *args) {
+    const modrb_source_t *was;
+    const char *err;
+    const char *name;
+    const char *source;
+    const char *value;
+
+    /* httpd runs both entries while it reads the config; only the walk sets
+     * the directive. */
+    if (cmd->directive == NULL) {
+        return NULL;
+    }
+
+    err = modrb_pass_env_args(cmd, args, &name, &source);
+    if (err == NULL) {
+        err = modrb_check_app_context(cmd);
+    }
+    if (err != NULL) {
+        return err;
+    }
+
+    was = cmd->directive->data;
+
+    if (cmd->server->is_virtual && was != NULL) {
+        err = modrb_origin_check(cmd, was->origin);
+        return err != NULL ? err : modrb_env_add(cmd, name, was->value, 1);
+    }
+
+    err = modrb_pass_env_value(cmd, source, &value);
+    if (err != NULL) {
+        return err;
+    }
+
+    if (cmd->server->is_virtual) {
+        return "RubyPassEnv: in a <VirtualHost> the source must have its "
+               "value before this line (its Define or DotEnv comes later)";
+    }
+
+    if (modrb_any_vhost_app()) {
+        err = modrb_main_source_check(cmd, source, was, value);
+        if (err != NULL) {
+            return err;
+        }
+    }
+
+    return modrb_env_add(cmd, name, value, 1);
 }
 
 /*
@@ -403,7 +955,7 @@ static const char *modrb_pass_env(cmd_parms *cmd, void *dummy, const char *name,
  * the working directory alone: the service's child runs in httpd's install
  * directory (mpm_winnt.c sets it), a console child in its launch directory.
  * The working directory belongs to the whole process, so this reaches every
- * module in the child; server config only, as with RubyEnv. A relative path
+ * module in the child; it goes with an app, as RubyEnv does. A relative path
  * resolves against ServerRoot, like every httpd path.
  */
 static const char *modrb_set_app_dir(cmd_parms *cmd, void *dummy,
@@ -412,7 +964,7 @@ static const char *modrb_set_app_dir(cmd_parms *cmd, void *dummy,
     apr_finfo_t finfo;
     apr_status_t rv;
     const char *dir;
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = modrb_check_app_context(cmd);
 
     if (err != NULL) {
         return err;
@@ -450,7 +1002,7 @@ static const char *modrb_set_app_dir(cmd_parms *cmd, void *dummy,
 
 /*
  * RubyTempDir <dir>: where request bodies over RubyInputMemory are spooled
- * (finding 30). Server config only: one directory for the child. It must
+ * (finding 30). One directory for each app's process. It must
  * exist and be a directory when the config is read. On Windows the files
  * inherit this directory's ACL, so it should be one only the service's
  * account can read; off Windows they are created 0600 and unlinked at once.
@@ -461,7 +1013,7 @@ static const char *modrb_set_temp_dir(cmd_parms *cmd, void *dummy,
     apr_finfo_t finfo;
     apr_status_t rv;
     const char *dir;
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = modrb_check_app_context(cmd);
 
     if (err != NULL) {
         return err;
@@ -499,13 +1051,12 @@ static const char *modrb_set_temp_dir(cmd_parms *cmd, void *dummy,
  * the Ruby VM (an abort_on_exception thread, a thread's SystemExit, fatal,
  * Thread.main.raise). restart, the default, gets a new child; past
  * MODRB_ABORT_MAX aborts in MODRB_ABORT_WINDOW_SEC the app answers 503
- * until httpd is restarted. ignore logs it and keeps the VM. Server config
- * only.
+ * until httpd is restarted. ignore logs it and keeps the VM.
  */
 static const char *modrb_set_app_abort(cmd_parms *cmd, void *dummy,
                                        const char *arg) {
     modrb_srv_cfg_t *cfg;
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = modrb_check_app_context(cmd);
 
     if (err != NULL) {
         return err;
@@ -520,6 +1071,7 @@ static const char *modrb_set_app_abort(cmd_parms *cmd, void *dummy,
     } else {
         return "RubyAppAbort: restart or ignore";
     }
+    cfg->app_abort_set = 1;
 
     return NULL;
 }
@@ -570,7 +1122,7 @@ static const char *modrb_set_output_level(cmd_parms *cmd, void *dummy,
                                           const char *arg) {
     modrb_srv_cfg_t *cfg;
     int level;
-    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    const char *err = modrb_check_app_context(cmd);
 
     if (err != NULL) {
         return err;
@@ -1039,25 +1591,9 @@ static const char *modrb_add_sendfile_root(cmd_parms *cmd, void *dcfg,
     }
 
     APR_ARRAY_PUSH(cfg->sendfile_roots, modrb_root_t *) = root;
+    cfg->sendfile_server = cmd->server; /* one section is in one server */
 
     return NULL;
-}
-
-const char *modrb_file_rc_text(modrb_file_rc_t rc) {
-    switch (rc) {
-    case MODRB_FILE_OK:
-        return "ok";
-    case MODRB_FILE_RELATIVE:
-        return "not an absolute path";
-    case MODRB_FILE_NOT_FOUND:
-        return "no such file";
-    case MODRB_FILE_NOT_REGULAR:
-        return "not a regular file";
-    case MODRB_FILE_OUTSIDE:
-        return "outside every RubySendfileRoot";
-    default:
-        return "could not be opened";
-    }
 }
 
 /*
@@ -1225,7 +1761,20 @@ modrb_file_rc_t modrb_file_open(request_rec *r, const apr_array_header_t *roots,
     return MODRB_FILE_OUTSIDE;
 }
 
+#define MODRB_PASS_ENV_HELP                                                    \
+    "Environment variable NAME for the Ruby VM's process, from the Define "    \
+    "or httpd environment variable SOURCE (default NAME)"
+
 static const command_rec modrb_cmds[] = {
+    /* Beside core's, with its arguments, contexts and help (core.c), so that
+     * every error reads the same. */
+    AP_INIT_TAKE12("Define", modrb_define_read, NULL,
+                   EXEC_ON_READ | ACCESS_CONF | RSRC_CONF,
+                   "Define a variable, optionally to a value.  Same as "
+                   "passing -D to the command line."),
+    AP_INIT_TAKE1("UnDefine", modrb_undefine_read, NULL,
+                  EXEC_ON_READ | ACCESS_CONF | RSRC_CONF,
+                  "Undefine the existence of a variable. Undo a Define."),
     AP_INIT_FLAG("RubyHandler", modrb_set_handler, NULL, ACCESS_CONF,
                  "On to serve this location with the Ruby application"),
     AP_INIT_TAKE1("RubyTimeout", modrb_set_timeout, NULL, ACCESS_CONF,
@@ -1240,10 +1789,12 @@ static const command_rec modrb_cmds[] = {
                   "Number of Ruby worker threads per child, 1 to 256"),
     AP_INIT_TAKE2("RubyEnv", modrb_set_env, NULL, RSRC_CONF,
                   "Environment variable NAME VALUE for the Ruby VM's process"),
-    AP_INIT_TAKE12("RubyPassEnv", modrb_pass_env, NULL, RSRC_CONF,
-                   "Environment variable NAME for the Ruby VM's process, from "
-                   "the Define or httpd environment variable SOURCE "
-                   "(default NAME)"),
+    /* Twice, and in this order: httpd looks for EXEC_ON_READ in the entry
+     * registered last (config.c, ap_build_config_sub). */
+    AP_INIT_RAW_ARGS("RubyPassEnv", modrb_pass_env, NULL, RSRC_CONF,
+                     MODRB_PASS_ENV_HELP),
+    AP_INIT_RAW_ARGS("RubyPassEnv", modrb_pass_env_read, NULL,
+                     RSRC_CONF | EXEC_ON_READ, MODRB_PASS_ENV_HELP),
     AP_INIT_TAKE1("RubyAppDir", modrb_set_app_dir, NULL, RSRC_CONF,
                   "Working directory for the child process running the Ruby "
                   "app (absolute, or relative to ServerRoot)"),
@@ -1501,102 +2052,6 @@ static void modrb_tramp_install(server_rec *s) {
  */
 static const char *modrb_temp_dir = NULL;
 
-#ifdef _WIN32
-/* apr_os_file_put registers no cleanup on Windows (apr 1.7 file_io/win32/
- * open.c:628-668): close the handle with the pool. A second close after an
- * explicit apr_file_close is a no-op (the handle is INVALID by then). */
-static apr_status_t modrb_spool_cleanup(void *data) {
-    return apr_file_close(data);
-}
-#endif
-
-/*
- * A new spool file in dir, open for reading and writing, that no other
- * process can open and that goes away with its last handle.
- *
- * Windows (finding 43): CreateFileW with share mode 0, so every other open
- * fails with a sharing violation while mod_rb holds it, an administrator's
- * included (APR's open always shares read, write and delete). CREATE_NEW
- * under a random name (retried if it exists), FILE_FLAG_DELETE_ON_CLOSE (the
- * OS deletes it also when the process dies), FILE_ATTRIBUTE_TEMPORARY. Who
- * may create names in dir is still dir's ACL; the file inherits it.
- *
- * Elsewhere mkstemp creates it 0600 and it is unlinked at once, as Puma does
- * (client.rb:609-614).
- */
-static apr_status_t modrb_spool_create(apr_pool_t *p, const char *dir,
-                                       apr_file_t **f) {
-#ifdef _WIN32
-    unsigned char rnd[8];
-    apr_status_t rv = APR_SUCCESS;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    int tries;
-
-    for (tries = 0; tries < 16 && h == INVALID_HANDLE_VALUE; tries++) {
-        const char *name;
-        int wlen;
-        wchar_t *w;
-
-        rv = apr_generate_random_bytes(rnd, sizeof(rnd));
-        if (rv != APR_SUCCESS) {
-            return rv;
-        }
-        name = apr_psprintf(p, "%s/mod_rb-%02x%02x%02x%02x%02x%02x%02x%02x",
-                            dir, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5],
-                            rnd[6], rnd[7]);
-        wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
-                                   NULL, 0);
-        if (wlen == 0) {
-            return APR_FROM_OS_ERROR(ERROR_NO_UNICODE_TRANSLATION);
-        }
-        w = apr_palloc(p, wlen * sizeof(wchar_t));
-        MultiByteToWideChar(CP_UTF8, 0, name, -1, w, wlen);
-
-        h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                        NULL);
-        if (h == INVALID_HANDLE_VALUE) {
-            DWORD e = GetLastError();
-
-            rv = APR_FROM_OS_ERROR(e);
-            if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) {
-                return rv;
-            }
-        }
-    }
-    if (h == INVALID_HANDLE_VALUE) {
-        return rv;
-    }
-
-    rv = apr_os_file_put(
-        f, &h, APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_BINARY, p);
-    if (rv != APR_SUCCESS) {
-        CloseHandle(h);
-        return rv;
-    }
-    apr_pool_cleanup_register(p, *f, modrb_spool_cleanup,
-                              apr_pool_cleanup_null);
-
-    return APR_SUCCESS;
-#else
-    char *tmpl = apr_pstrcat(p, dir, "/mod_rb-XXXXXX", NULL);
-    apr_status_t rv =
-        apr_file_mktemp(f, tmpl,
-                        APR_FOPEN_CREATE | APR_FOPEN_READ | APR_FOPEN_WRITE |
-                            APR_FOPEN_EXCL | APR_FOPEN_BINARY,
-                        p);
-
-    if (rv == APR_SUCCESS) {
-        rv = apr_file_remove(tmpl, p);
-        if (rv != APR_SUCCESS) {
-            apr_file_close(*f);
-        }
-    }
-
-    return rv;
-#endif
-}
-
 static void modrb_temp_dir_init(apr_pool_t *p, server_rec *s,
                                 const modrb_srv_cfg_t *cfg) {
     const char *dir = cfg->temp_dir;
@@ -1637,6 +2092,9 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
     modrb_srv_cfg_t *cfg = ap_get_module_config(s->module_config, &rb_module);
     const char *app_path = cfg->app_path;
 
+#ifdef __linux__
+    modrb_sup_child_init();
+#endif
 #ifndef _WIN32
     /* Before the VM thread exists (finding 25). */
     modrb_tramp_install(s);
@@ -1683,7 +2141,8 @@ static void modrb_child_init(apr_pool_t *p, server_rec *s) {
         modrb_output_child_init(p, s, cfg);
     }
 
-    modrb_vm_start(p, s, app_path, cfg->app_kind, cfg->threads, cfg->app_abort);
+    modrb_vm_start(p, modrb_srv(s), app_path, cfg->app_kind, cfg->threads,
+                   cfg->app_abort);
 }
 
 /* How much one ap_get_brigade call asks for while reading a request body. */
@@ -1717,85 +2176,27 @@ static int modrb_read_failed(request_rec *r, apr_status_t rv) {
     return status;
 }
 
-/* From memory to a spool file, once the body outgrows RubyInputMemory. */
-static int modrb_spool_start(request_rec *r, modrb_input_t *in) {
-    apr_status_t rv;
-
-    if (modrb_temp_dir == NULL) {
+/* The answer to modrb_input_spool's or modrb_input_append's result
+ * (req_queue.c, per-vhost apps F4a): OK, or a logged 500. */
+static int modrb_spool_answer(request_rec *r, modrb_spool_rc_t rc,
+                              apr_status_t rv) {
+    switch (rc) {
+    case MODRB_SPOOL_OK:
+        return OK;
+    case MODRB_SPOOL_NONE:
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "mod_rb: the request body is larger than "
                       "RubyInputMemory and no spool directory is usable "
                       "(see the startup lines)");
-        return HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    rv = modrb_spool_create(in->own, modrb_temp_dir, &in->file);
-    if (rv == APR_SUCCESS && in->len > 0) {
-        rv = apr_file_write_full(in->file, in->mem, (apr_size_t)in->len, NULL);
-    }
-
-    if (rv != APR_SUCCESS) {
+        break;
+    default:
         ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
                       "mod_rb: could not spool the request body to %s",
                       modrb_temp_dir);
-        return HTTP_INTERNAL_SERVER_ERROR;
+        break;
     }
 
-    in->mem = NULL; /* its bytes stay in in->own: at most RubyInputMemory */
-    return OK;
-}
-
-/* Append n bytes of body: to memory while it fits in limit, else to the
- * spool file. Memory grows by doubling, so a body of unknown length costs
- * at most twice the limit before it is spooled. */
-static int modrb_input_append(request_rec *r, modrb_input_t *in,
-                              apr_off_t limit, const char *data, apr_size_t n) {
-    apr_status_t rv;
-
-    if (in->file == NULL && in->len + (apr_off_t)n > limit) {
-        int rc = modrb_spool_start(r, in);
-
-        if (rc != OK) {
-            return rc;
-        }
-    }
-
-    if (in->file != NULL) {
-        rv = apr_file_write_full(in->file, data, n, NULL);
-        if (rv != APR_SUCCESS) {
-            ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
-                          "mod_rb: could not spool the request body to %s",
-                          modrb_temp_dir);
-            return HTTP_INTERNAL_SERVER_ERROR;
-        }
-    } else {
-        apr_size_t need = (apr_size_t)in->len + n;
-
-        if (need > in->mem_cap) {
-            apr_size_t cap = in->mem_cap * 2;
-            char *mem;
-
-            if (cap < need) {
-                cap = need < 8192 ? 8192 : need;
-            }
-            if ((apr_off_t)cap > limit) {
-                cap = (apr_size_t)limit;
-            }
-
-            mem = apr_palloc(in->own, cap);
-            if (in->len > 0) {
-                memcpy(mem, in->mem, (apr_size_t)in->len);
-            }
-            in->mem = mem;
-            in->mem_cap = cap;
-        }
-
-        memcpy(in->mem + in->len, data, n);
-    }
-
-    in->len += (apr_off_t)n;
-
-    return OK;
+    return HTTP_INTERNAL_SERVER_ERROR;
 }
 
 /*
@@ -1807,7 +2208,7 @@ static int modrb_input_append(request_rec *r, modrb_input_t *in,
  * stalled clients are bounded by httpd: mod_reqtimeout (RequestReadTimeout)
  * and Timeout per read; sizes by LimitRequestBody.
  */
-static int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in) {
+int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in) {
     apr_bucket_brigade *bb;
     const char *cl = apr_table_get(r->headers_in, "Content-Length");
     int seen_eos = 0;
@@ -1820,7 +2221,11 @@ static int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in) {
         /* HTTP_IN has already refused an invalid one. */
         if (apr_strtoff(&clen, cl, &end, 10) == APR_SUCCESS && *end == '\0') {
             if (clen > limit) {
-                rc = modrb_spool_start(r, in);
+                apr_status_t rv;
+                modrb_spool_rc_t src =
+                    modrb_input_spool(in, modrb_temp_dir, &rv);
+
+                rc = modrb_spool_answer(r, src, rv);
                 if (rc != OK) {
                     return rc;
                 }
@@ -1865,7 +2270,10 @@ static int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in) {
             }
 
             if (n > 0) {
-                rc = modrb_input_append(r, in, limit, data, n);
+                modrb_spool_rc_t src =
+                    modrb_input_append(in, limit, modrb_temp_dir, data, n, &rv);
+
+                rc = modrb_spool_answer(r, src, rv);
                 if (rc != OK) {
                     break;
                 }
@@ -1884,6 +2292,61 @@ static int modrb_read_body(request_rec *r, apr_off_t limit, modrb_input_t *in) {
  * handed over without a copy. */
 static void modrb_chunk_bucket_free(void *data) {
     free((char *)data - offsetof(modrb_chunk_t, data));
+}
+
+/*
+ * End a response that failed after its start: what bb still has, then an error
+ * bucket and EOS (see modrb_send_body). The data goes out on its own first: an
+ * error bucket in the brigade that sends the headers makes the header filter
+ * drop the brigade and answer with an error page instead
+ * (http_filters.c:1513-1518), which would make the outcome depend on how fast
+ * the app failed.
+ */
+void modrb_pass_broken(request_rec *r, apr_bucket_brigade *bb) {
+    apr_bucket_alloc_t *alloc = r->connection->bucket_alloc;
+
+    if (!APR_BRIGADE_EMPTY(bb)) {
+        APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_flush_create(alloc));
+        ap_pass_brigade(r->output_filters, bb);
+        apr_brigade_cleanup(bb);
+    }
+    APR_BRIGADE_INSERT_TAIL(
+        bb, ap_bucket_error_create(HTTP_BAD_GATEWAY, NULL, r->pool, alloc));
+    APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(alloc));
+    ap_pass_brigade(r->output_filters, bb);
+    apr_brigade_cleanup(bb);
+}
+
+/*
+ * Step 5c: a file is the response's body. One brigade, file buckets plus EOS,
+ * as httpd's default handler sends a static file: Content-Length from the
+ * file's size (replacing the app's, e.g. Rack::Sendfile's "0"), EnableSendfile
+ * and EnableMMAP apply, HEAD drops the body, and httpd's byterange filter
+ * serves Range requests (finding 31: for file bodies only).
+ */
+int modrb_send_file(request_rec *r, apr_file_t *file, apr_off_t len) {
+    conn_rec *c = r->connection;
+    apr_bucket_brigade *bb = apr_brigade_create(r->pool, c->bucket_alloc);
+    apr_status_t rv;
+
+    apr_table_unset(r->headers_out, "Content-Length");
+    ap_set_content_length(r, len);
+
+    if (len > 0) {
+        apr_brigade_insert_file(bb, file, 0, len, r->pool);
+    }
+    APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
+
+    rv = ap_pass_brigade(r->output_filters, bb);
+    apr_brigade_cleanup(bb);
+
+    if (rv != APR_SUCCESS || c->aborted) {
+        ap_log_rerror(APLOG_MARK, APLOG_INFO, rv, r,
+                      "mod_rb: sending the file response failed (client "
+                      "gone or too slow)");
+    }
+
+    return OK;
 }
 
 /*
@@ -1913,35 +2376,10 @@ static int modrb_send_body(request_rec *r, modrb_req_t *req) {
     apr_bucket_brigade *bb = apr_brigade_create(r->pool, c->bucket_alloc);
     apr_off_t sent = 0;
 
-    /*
-     * Step 5c: the body is a file (the worker committed with eof and has
-     * moved on). One brigade, file buckets plus EOS, as httpd's default
-     * handler sends a static file: Content-Length from the file's size
-     * (replacing the app's, e.g. Rack::Sendfile's "0"), EnableSendfile and
-     * EnableMMAP apply, HEAD drops the body, and httpd's byterange filter
-     * serves Range requests (finding 31: for file bodies only).
-     */
+    /* Step 5c: the body is a file; the worker committed with eof and has moved
+     * on. */
     if (req->file != NULL) {
-        apr_status_t rv;
-
-        apr_table_unset(r->headers_out, "Content-Length");
-        ap_set_content_length(r, req->file_len);
-
-        if (req->file_len > 0) {
-            apr_brigade_insert_file(bb, req->file, 0, req->file_len, r->pool);
-        }
-        APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
-
-        rv = ap_pass_brigade(r->output_filters, bb);
-        apr_brigade_cleanup(bb);
-
-        if (rv != APR_SUCCESS || c->aborted) {
-            ap_log_rerror(APLOG_MARK, APLOG_INFO, rv, r,
-                          "mod_rb: sending the file response failed (client "
-                          "gone or too slow)");
-        }
-
-        return OK;
+        return modrb_send_file(r, req->file, req->file_len);
     }
 
     for (;;) {
@@ -1985,22 +2423,16 @@ static int modrb_send_body(request_rec *r, modrb_req_t *req) {
         }
 
         if (broken) {
-            /* The data goes out on its own first: an error bucket in the
-             * brigade that sends the headers makes the header filter drop
-             * the brigade and answer with an error page instead
-             * (http_filters.c:1513-1518), which would make the outcome depend
-             * on how fast the worker failed. */
-            if (!APR_BRIGADE_EMPTY(bb)) {
-                APR_BRIGADE_INSERT_TAIL(
-                    bb, apr_bucket_flush_create(c->bucket_alloc));
-                ap_pass_brigade(r->output_filters, bb);
-                apr_brigade_cleanup(bb);
-            }
-            APR_BRIGADE_INSERT_TAIL(
-                bb, ap_bucket_error_create(HTTP_BAD_GATEWAY, NULL, r->pool,
-                                           c->bucket_alloc));
-            APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
-        } else if (eof) {
+            modrb_pass_broken(r, bb);
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
+                          "mod_rb: response truncated after %" APR_OFF_T_FMT
+                          " body bytes: the app failed after it started "
+                          "(see the worker's line)",
+                          sent);
+            return OK;
+        }
+
+        if (eof) {
             APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(c->bucket_alloc));
         } else {
             APR_BRIGADE_INSERT_TAIL(bb,
@@ -2009,15 +2441,6 @@ static int modrb_send_body(request_rec *r, modrb_req_t *req) {
 
         rv = ap_pass_brigade(r->output_filters, bb);
         apr_brigade_cleanup(bb);
-
-        if (broken) {
-            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
-                          "mod_rb: response truncated after %" APR_OFF_T_FMT
-                          " body bytes: the app failed after it started "
-                          "(see the worker's line)",
-                          sent);
-            return OK;
-        }
 
         if (rv != APR_SUCCESS || c->aborted) {
             if (!eof) {
@@ -2056,9 +2479,18 @@ static int modrb_handler(request_rec *r) {
     int committed;
     int status = 0;
 
+    const modrb_srv_cfg_t *scfg;
     modrb_dir_cfg_t *dcfg = ap_get_module_config(r->per_dir_config, &rb_module);
     if (dcfg == NULL || dcfg->enabled != 1) {
         return DECLINED;
+    }
+
+    /* Per-vhost apps: a vhost's own app has a process of its own, and the main
+     * config's app must never answer for it. So this comes before anything
+     * looks at the VM. */
+    scfg = ap_get_module_config(r->server->module_config, &rb_module);
+    if (scfg->vhost_app) {
+        return modrb_app_handler(r, dcfg, scfg->app);
     }
 
     /* Finding 44: a refusal already known gets its 503 before the body is
@@ -2068,26 +2500,30 @@ static int modrb_handler(request_rec *r) {
      * below. */
     why = modrb_vm_refusal();
     if (why != MODRB_REFUSE_NONE) {
-        modrb_refusal_note(r->server, why);
+        modrb_refusal_note(modrb_srv(r->server), why);
         r->connection->keepalive = AP_CONN_CLOSE;
         return HTTP_SERVICE_UNAVAILABLE;
     }
 
-    req = modrb_req_create(r);
+    /* what is escaped: it goes into error-log lines after the commit. */
+    req = modrb_req_create(
+        r->pool, modrb_srv(r->server),
+        ap_escape_logitem(r->pool,
+                          apr_pstrcat(r->pool, r->method, " ", r->uri, NULL)));
     if (req == NULL) {
         ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
                       "mod_rb: could not create the request record");
         return HTTP_INTERNAL_SERVER_ERROR;
     }
+    req->host = r;
 
     {
-        apr_off_t limit = dcfg->input_memory >= 0 ? dcfg->input_memory
-                                                  : MODRB_INPUT_MEMORY_DEFAULT;
         int rc;
 
         req->input = modrb_input_create();
-        rc = req->input != NULL ? modrb_read_body(r, limit, req->input)
-                                : HTTP_INTERNAL_SERVER_ERROR;
+        rc = req->input != NULL
+                 ? modrb_read_body(r, modrb_input_limit(dcfg), req->input)
+                 : HTTP_INTERNAL_SERVER_ERROR;
 
         if (rc != OK) {
             /* Both references: the body (and any spool file) goes now. */
@@ -2096,6 +2532,9 @@ static int modrb_handler(request_rec *r) {
             return rc;
         }
     }
+
+    /* What the worker builds the Rack env from: it reads this, not r. */
+    modrb_reqview_build(r, req);
 
     /* RubyTimeout starts now that the whole body is here (finding 30): it
      * measures the app, not the upload, which httpd bounds itself. A request
@@ -2106,7 +2545,7 @@ static int modrb_handler(request_rec *r) {
     if (rv != APR_SUCCESS) {
         if (why != MODRB_REFUSE_NONE) {
             /* No app, no worker, or stopping: one line per window. */
-            modrb_refusal_note(r->server, why);
+            modrb_refusal_note(modrb_srv(r->server), why);
         } else {
             ap_log_rerror(APLOG_MARK, APLOG_ERR, rv, r,
                           rv == APR_EAGAIN ? "mod_rb: request queue full"
@@ -2189,7 +2628,7 @@ static int modrb_handler(request_rec *r) {
 
     if (!done) {
         if (why != MODRB_REFUSE_NONE) {
-            modrb_refusal_note(r->server, why);
+            modrb_refusal_note(modrb_srv(r->server), why);
         } else {
             ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r,
                           "mod_rb: no Ruby worker took the request within "
@@ -2214,6 +2653,31 @@ static int modrb_handler(request_rec *r) {
 #define MODRB_COMPILER "an unknown compiler"
 #endif
 
+#ifndef MODRB_SUPERVISOR
+/* Per-vhost apps, finding 5b: where a vhost's app has no process (app_sup.c),
+ * one line for each such vhost at every start: not after the first of httpd's
+ * two reads at startup. */
+static void modrb_vhost_apps_note(server_rec *s) {
+    if (ap_state_query(AP_SQ_MAIN_STATE) == AP_SQ_MS_CREATE_PRE_CONFIG) {
+        return;
+    }
+
+    for (; s != NULL; s = s->next) {
+        const modrb_srv_cfg_t *cfg =
+            ap_get_module_config(s->module_config, &rb_module);
+
+        if (cfg->vhost_app) {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
+                         "mod_rb: the RubyApp in the <VirtualHost> %s (%s:%d) "
+                         "is not served yet: this version can't start its "
+                         "process; its requests will get 503",
+                         s->server_hostname != NULL ? s->server_hostname : "?",
+                         cfg->app_file, cfg->app_line);
+        }
+    }
+}
+#endif
+
 static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
                              apr_pool_t *ptemp, server_rec *s) {
     /* Item 12: which mod_rb this is. Not added to the Server header
@@ -2228,7 +2692,10 @@ static int modrb_post_config(apr_pool_t *pconf, apr_pool_t *plog,
                      "mod_rb %s (r%s), built %s with %s", MODRB_VERSION,
                      MODRB_REVISION, __DATE__, MODRB_COMPILER);
     }
-    modrb_log_versions(s);
+    modrb_log_versions(modrb_srv(s));
+#ifndef MODRB_SUPERVISOR
+    modrb_vhost_apps_note(s);
+#endif
 
     /* The app abort counter (finding 33): a startup error if it can't be
      * set up, rather than restarting an aborting app without a limit. */
@@ -2292,13 +2759,29 @@ static void modrb_register_hooks(apr_pool_t *p) {
      * APR ignores a predecessor that isn't registered. */
     static const char *const modrb_child_init_pre[] = {"mpm_winnt.c", NULL};
 
+    /* Before any module sees the config tree. */
+    ap_hook_pre_config(modrb_pre_config, NULL, NULL, APR_HOOK_REALLY_FIRST);
+    ap_hook_check_config(modrb_check_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_config(modrb_post_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_child_init(modrb_child_init, modrb_child_init_pre, NULL,
                        APR_HOOK_MIDDLE);
+#ifdef MODRB_SUPERVISOR
+    /* Per-vhost apps, finding 6: their processes, once every other module has
+     * accepted the config. */
+    ap_hook_post_config(modrb_sup_post_config, NULL, NULL,
+                        APR_HOOK_REALLY_LAST);
+#endif
+#ifdef __linux__
+    ap_hook_monitor(modrb_sup_monitor, NULL, NULL, APR_HOOK_MIDDLE);
+#endif
+#ifdef _WIN32
+    ap_hook_child_status(modrb_sup_child_status, NULL, NULL, APR_HOOK_MIDDLE);
+#endif
     ap_hook_handler(modrb_handler, NULL, NULL, APR_HOOK_MIDDLE);
 #ifndef _WIN32
-    /* Item 9: the parent judges each child's exit (crash counting). */
-    ap_hook_child_status(modrb_abort_child_status, NULL, NULL, APR_HOOK_MIDDLE);
+    /* Item 9: the parent judges each child's exit (crash counting). Finding
+     * 58: what a child still does for others as it ends for the app. */
+    modrb_abort_hooks();
 #endif
 }
 
@@ -2307,6 +2790,6 @@ AP_DECLARE_MODULE(rb) = {
     modrb_create_dir_cfg, /* per-directory config creator */
     modrb_merge_dir_cfg,  /* per-directory config merger */
     modrb_create_srv_cfg, /* per-server config creator  */
-    NULL,                 /* per-server config merger  */
+    modrb_merge_srv_cfg,  /* per-server config merger  */
     modrb_cmds,           /* command table            */
     modrb_register_hooks};

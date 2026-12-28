@@ -9,8 +9,9 @@ called `www-run`.
 ## 1. Prerequisites
 
 - **httpd 2.4 with `apxs` and its headers:** your distribution's
-  `-devel`/`-dev` package, or a source build. Also the apr and apr-util
-  headers.
+  `-devel`/`-dev` package, or a source build. Also the development files
+  (headers, libraries, `apr-1-config` and `apu-1-config`) of the APR and
+  APR-util that httpd was built with.
 - **A C99 compiler, and CMake 3.20 or later** (Ninja or make).
 - **Ruby 4.0 built as a shared library.** This must print `"yes"`:
 
@@ -45,13 +46,17 @@ cmake -S mod_rb -B build-mod_rb -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build build-mod_rb
 ```
 
-httpd's paths come from `apxs -q`, Ruby's from that Ruby's `RbConfig`.
-Checks:
+httpd's paths come from `apxs -q`, Ruby's from that Ruby's `RbConfig`. An
+httpd with an APR of its own (`--with-included-apr`, or a private prefix) needs
+no option: the build takes the libraries that httpd's own `apr-1-config` and
+`apu-1-config` name, and `modrb_host` keeps their path, so it needs no
+`LD_LIBRARY_PATH`. Checks:
 
 ```bash
 nm -D --defined-only build-mod_rb/mod_rb.so   # rb_module only
 readelf -d build-mod_rb/mod_rb.so             # NEEDED libruby.so.4.0, RUNPATH /opt/ruby/4.0.9/lib
 ldd build-mod_rb/mod_rb.so                    # libruby resolved from /opt/ruby/4.0.9/lib
+ldd build-mod_rb/modrb_host                   # that libruby, and httpd's own libapr-1, libaprutil-1
 ```
 
 ## 4. Install
@@ -60,9 +65,13 @@ ldd build-mod_rb/mod_rb.so                    # libruby resolved from /opt/ruby/
 sudo cmake --install build-mod_rb
 ```
 
-This copies `mod_rb.so` into apxs's `LIBEXECDIR` (`apxs -q LIBEXECDIR`, httpd's
-`modules/`); `CMAKE_INSTALL_PREFIX` is not used. Then stop or gracefully
-restart httpd.
+This copies `mod_rb.so`, `modrb_host` and `modrb_watch` into apxs's
+`LIBEXECDIR` (`apxs -q LIBEXECDIR`, httpd's `modules/`); `CMAKE_INSTALL_PREFIX`
+is not used. The two programs are for
+[an app in a virtual host](directives.md#an-app-in-a-virtual-host):
+`modrb_host` runs it, and `modrb_watch` starts `modrb_host`, and starts it again
+when it ends. Keep the three together, from the same build: mod_rb looks for them
+beside itself. Then stop or gracefully restart httpd.
 
 ## 5. Load it
 
@@ -80,7 +89,8 @@ RubyTempDir /var/lib/myapp/spool
 ```
 
 No `LoadFile` for libruby is needed on Linux: the module's RUNPATH finds it.
-The directives are described in [directives.md](directives.md).
+The directives are described in [directives.md](directives.md). For several apps,
+[virtual-hosts.md](virtual-hosts.md) has a complete example.
 
 ## 6. Accounts and ownership
 
@@ -93,7 +103,8 @@ httpd is started by root, and its children run as `User`/`Group`.
 - the Gemfile and its lock.
 
 None of these may be under a private home directory. The module itself may
-live anywhere root can read: the parent loads it.
+live anywhere root can read: the parent loads it. With an app in a virtual host,
+the `User` must also be able to run `modrb_host` and `modrb_watch` beside it.
 
 **A read-only deploy needs its platform in `Gemfile.lock`, with checksums.**
 Run these where the lock is kept, and commit the lock:
@@ -144,7 +155,8 @@ sets `AllowOverride` still looks for `.htaccess` in every parent directory.
 
 A graceful restart, a graceful stop and a stop each take about a second.
 
-Each child process has its own Ruby VM with `RubyThreads` threads. The app
+Each child process has its own Ruby VM with `RubyThreads` threads; an app in a
+virtual host has one process for all of them. The app
 abort counter (`RubyAppAbort`) is shared memory created by the parent, so it
 works across children and across the `User` change.
 

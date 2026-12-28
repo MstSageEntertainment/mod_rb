@@ -6,26 +6,27 @@
 #include "rb_internal.h"
 #include "ruby/internal/memory.h"
 
-APLOG_USE_MODULE(rb);
-
 #ifdef WIN32
 /*
  * ruby_init installs a console control handler that claims Ctrl+C before
  * Apache's sees t. Windows calls handlers in reverse reistration order,
- * so registering ours after  ruby_init uts it in front. ap_signal_parent is
- * declared in mod_rb.h.
+ * so registering ours after  ruby_init uts it in front. It asks httpd's
+ * parent to shut down through host_httpd.c (modrb_host_stop_server).
  */
 static BOOL WINAPI modrb_console_handler(DWORD ctrl_type) {
     switch (ctrl_type) {
     case CTRL_C_EVENT:
     case CTRL_CLOSE_EVENT:
     case CTRL_SHUTDOWN_EVENT:
-        ap_signal_parent(MODRB_SIGNAL_PARENT_SHUTDOWN);
+        modrb_host_stop_server();
         return true;
     default:
         return false;
     }
 }
+
+/* Of data: a function's address would be the import thunk in this module. */
+const void *modrb_ruby_dll_address(void) { return &rb_cObject; }
 #else /* not WIN32 */
 #include <signal.h>
 #include <pthread.h>
@@ -103,10 +104,10 @@ static void modrb_sig_give_back_startup(modrb_vm_t *vm) {
         if (after != before) {
             modrb_ruby_handlers[modrb_n_ruby++] = after;
             sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
-            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
-                         "mod_rb: gave SIG%s back to httpd (Ruby took it at "
-                         "startup)",
-                         modrb_sig_names[i]);
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_DEBUG, 0, vm->s,
+                            "mod_rb: gave SIG%s back to httpd (Ruby took it at "
+                            "startup)",
+                            modrb_sig_names[i]);
         }
     }
 }
@@ -131,10 +132,10 @@ static void modrb_sig_give_back_app(modrb_vm_t *vm) {
         for (j = 0; j < modrb_n_ruby; j++) {
             if (h == modrb_ruby_handlers[j]) {
                 sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
-                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                             "mod_rb: gave SIG%s back to httpd (the app "
-                             "trapped it while loading)",
-                             modrb_sig_names[i]);
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                                "mod_rb: gave SIG%s back to httpd (the app "
+                                "trapped it while loading)",
+                                modrb_sig_names[i]);
                 break;
             }
         }
@@ -176,16 +177,16 @@ static void modrb_sig_give_back_end(modrb_vm_t *vm, int after_cleanup) {
 
         if (ruby) {
             sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
-            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                         "mod_rb: gave SIG%s back to httpd (the app trapped "
-                         "it at runtime)",
-                         modrb_sig_names[i]);
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                            "mod_rb: gave SIG%s back to httpd (the app trapped "
+                            "it at runtime)",
+                            modrb_sig_names[i]);
         } else if (after_cleanup && modrb_sigs[i] == SIGINT &&
                    (h == (void *)SIG_IGN || h == (void *)SIG_DFL)) {
             sigaction(modrb_sigs[i], &modrb_sig_record.before[i], NULL);
-            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
-                         "mod_rb: gave SIGINT back to httpd (ruby_cleanup "
-                         "reset it)");
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_DEBUG, 0, vm->s,
+                            "mod_rb: gave SIGINT back to httpd (ruby_cleanup "
+                            "reset it)");
         }
     }
 }
@@ -230,10 +231,10 @@ static int modrb_sig_hand_back(modrb_vm_t *vm, VALUE err) {
         }
 
         sigaction(signo, &modrb_sig_record.before[i], NULL);
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                     "mod_rb: httpd signal SIG%s reached Ruby (the app "
-                     "trapped it at runtime); handed back to httpd",
-                     modrb_sig_names[i]);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                        "mod_rb: httpd signal SIG%s reached Ruby (the app "
+                        "trapped it at runtime); handed back to httpd",
+                        modrb_sig_names[i]);
         kill(getpid(), signo);
         return 1;
     }
@@ -250,11 +251,11 @@ static VALUE modrb_app;
  * The versions line logged in post_config (mod_rb.c). It lives here so the
  * Apache side needs no Ruby headers.
  */
-void modrb_log_versions(server_rec *s) {
-    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
-                 "mod_rb: Ruby API %d.%d.%d, runtime %s",
-                 RUBY_API_VERSION_MAJOR, RUBY_API_VERSION_MINOR,
-                 RUBY_API_VERSION_TEENY, ruby_version);
+void modrb_log_versions(modrb_srv_t *s) {
+    modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, s,
+                    "mod_rb: Ruby API %d.%d.%d, runtime %s",
+                    RUBY_API_VERSION_MAJOR, RUBY_API_VERSION_MINOR,
+                    RUBY_API_VERSION_TEENY, ruby_version);
 }
 
 /*
@@ -306,7 +307,7 @@ static VALUE modrb_exc_text(VALUE err) {
  * delivered there (thread.c rb_thread_kill turns a kill of the main thread
  * into rb_exit in the calling thread).
  */
-void modrb_log_exception(server_rec *s, const char *what) {
+void modrb_log_exception(modrb_srv_t *s, const char *what) {
     int state = 0;
     VALUE err = rb_errinfo();
     VALUE msg = modrb_protect(modrb_full_message, err, &state);
@@ -316,11 +317,11 @@ void modrb_log_exception(server_rec *s, const char *what) {
      * "may not be NUL-terminated"; string.c str_new_static), and an
      * exception class may override full_message. */
     if (state || !RB_TYPE_P(msg, T_STRING)) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
-                     "mod_rb: %s: (could not format exception)", what);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, s,
+                        "mod_rb: %s: (could not format exception)", what);
     } else {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, "mod_rb: %s: %.*s", what,
-                     (int)RSTRING_LEN(msg), RSTRING_PTR(msg));
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, s, "mod_rb: %s: %.*s",
+                        what, (int)RSTRING_LEN(msg), RSTRING_PTR(msg));
     }
 
     RB_GC_GUARD(msg);
@@ -491,18 +492,18 @@ static VALUE modrb_load_rackup(modrb_vm_t *vm, VALUE path) {
     /* Logged before loading, so a relative-path or bundle problem in the
      * load has the working directory and Gemfile next to it. */
     if (NIL_P(gemfile)) {
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                     "mod_rb: config.ru mode: %s; Gemfile: none; working "
-                     "directory: %.*s",
-                     vm->app_path, (int)RSTRING_LEN(pwd), RSTRING_PTR(pwd));
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: config.ru mode: %s; Gemfile: none; working "
+                        "directory: %.*s",
+                        vm->app_path, (int)RSTRING_LEN(pwd), RSTRING_PTR(pwd));
     } else {
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                     "mod_rb: config.ru mode: %s; Gemfile: %.*s (%.*s); "
-                     "working directory: %.*s",
-                     vm->app_path, (int)RSTRING_LEN(gemfile),
-                     RSTRING_PTR(gemfile), (int)RSTRING_LEN(source),
-                     RSTRING_PTR(source), (int)RSTRING_LEN(pwd),
-                     RSTRING_PTR(pwd));
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: config.ru mode: %s; Gemfile: %.*s (%.*s); "
+                        "working directory: %.*s",
+                        vm->app_path, (int)RSTRING_LEN(gemfile),
+                        RSTRING_PTR(gemfile), (int)RSTRING_LEN(source),
+                        RSTRING_PTR(source), (int)RSTRING_LEN(pwd),
+                        RSTRING_PTR(pwd));
     }
 
     app = rb_funcall(load, id_call, 2, path, NIL_P(gemfile) ? Qfalse : Qtrue);
@@ -616,9 +617,9 @@ static void *modrb_queue_pop(void *data) {
 
     if (rv != APR_EINTR) {
         if (rv != APR_EOF) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, rv, w->vm->s,
-                         "mod_rb: worker %d: waiting for requests failed",
-                         w->index);
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, rv, w->vm->s,
+                            "mod_rb: worker %d: waiting for requests failed",
+                            w->index);
         }
         w->pop_rc = MODRB_POP_STOP;
     }
@@ -685,7 +686,7 @@ static VALUE modrb_worker_exit(VALUE arg) {
                  * with a claimed, unfinished request: a 500, or, once the
                  * response has started, a truncated one (step 5a). */
                 if (!req->committed) {
-                    req->status = HTTP_INTERNAL_SERVER_ERROR;
+                    req->status = MODRB_HTTP_INTERNAL_SERVER_ERROR;
                 } else if (!req->eof) {
                     req->broken = 1;
                     truncated = 1;
@@ -703,15 +704,15 @@ static VALUE modrb_worker_exit(VALUE arg) {
         if (requeue && !apr_atomic_read32(&vm->stopping) &&
             apr_queue_trypush(vm->queue, req) == APR_SUCCESS) {
             /* The queue keeps the reference this worker held. */
-            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
-                         "mod_rb: requeued a request popped by worker %d",
-                         w->index);
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_DEBUG, 0, vm->s,
+                            "mod_rb: requeued a request popped by worker %d",
+                            w->index);
         } else {
             if (requeue) {
                 apr_thread_mutex_lock(req->mutex);
 
                 if (!req->done && !req->abandoned) {
-                    req->status = HTTP_SERVICE_UNAVAILABLE;
+                    req->status = MODRB_HTTP_SERVICE_UNAVAILABLE;
                     req->done = 1;
                     apr_thread_cond_broadcast(req->cond);
                 }
@@ -724,20 +725,21 @@ static VALUE modrb_worker_exit(VALUE arg) {
     }
 
     if (killed_in_request) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                     "mod_rb: worker %d was killed during a request (%s); "
-                     "replacing it",
-                     w->index,
-                     truncated ? "its started response was truncated"
-                               : "answered 500");
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                        "mod_rb: worker %d was killed during a request (%s); "
+                        "replacing it",
+                        w->index,
+                        truncated ? "its started response was truncated"
+                                  : "answered 500");
     } else if (w->exit_reason != NULL) {
-        ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
-                     "mod_rb: worker %d exited: %s", w->index, w->exit_reason);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_DEBUG, 0, vm->s,
+                        "mod_rb: worker %d exited: %s", w->index,
+                        w->exit_reason);
     } else {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                     "mod_rb: worker %d exited: ended by Thread#kill or an "
-                     "exception outside a request",
-                     w->index);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                        "mod_rb: worker %d exited: ended by Thread#kill or an "
+                        "exception outside a request",
+                        w->index);
     }
 
     /* Last access to w: the supervisor may reuse the slot right away. */
@@ -766,15 +768,16 @@ static void modrb_worker_ignored(modrb_worker_t *w, const char *when) {
     }
 
     if (!state && RB_TYPE_P(text, T_STRING)) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
-                     "mod_rb: worker %d ignored an exception raised into it "
-                     "%s: %.*s",
-                     w->index, when, (int)RSTRING_LEN(text), RSTRING_PTR(text));
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, w->vm->s,
+                        "mod_rb: worker %d ignored an exception raised into it "
+                        "%s: %.*s",
+                        w->index, when, (int)RSTRING_LEN(text),
+                        RSTRING_PTR(text));
     } else {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
-                     "mod_rb: worker %d ignored an exception raised into it "
-                     "%s: (could not format exception)",
-                     w->index, when);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, w->vm->s,
+                        "mod_rb: worker %d ignored an exception raised into it "
+                        "%s: (could not format exception)",
+                        w->index, when);
     }
 
     RB_GC_GUARD(text);
@@ -833,10 +836,10 @@ static int modrb_worker_retire_if_killed(modrb_worker_t *w, const char *when) {
             return 0;
         }
 
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, w->vm->s,
-                     "mod_rb: worker %d found marked as killed %s (a kill "
-                     "was swallowed); replacing it",
-                     w->index, when);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, w->vm->s,
+                        "mod_rb: worker %d found marked as killed %s (a kill "
+                        "was swallowed); replacing it",
+                        w->index, when);
         w->exit_reason = "retired: marked as killed";
 
         return 1;
@@ -908,8 +911,8 @@ static VALUE modrb_worker_loop(VALUE arg) {
 
         if (req->abandoned) {
             apr_thread_mutex_unlock(req->mutex);
-            ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, vm->s,
-                         "mod_rb: skipped an abandoned request");
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_DEBUG, 0, vm->s,
+                            "mod_rb: skipped an abandoned request");
             w->current = NULL;
             modrb_req_release(req);
             continue;
@@ -946,10 +949,10 @@ static VALUE modrb_worker_loop(VALUE arg) {
                 rb_set_errinfo(Qnil);
             } else if (ctx.client_gone) {
                 /* The client's doing, not the app's: info, no trace. */
-                ap_log_error(APLOG_MARK, APLOG_INFO, 0, vm->s,
-                             "mod_rb: client went away after %" APR_OFF_T_FMT
-                             " body bytes (%s); the body was closed",
-                             ctx.sent, req->what);
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_INFO, 0, vm->s,
+                                "mod_rb: client went away after %" APR_OFF_T_FMT
+                                " body bytes (%s); the body was closed",
+                                ctx.sent, req->what);
                 rb_set_errinfo(Qnil);
             } else if (ctx.committed) {
                 char what[320];
@@ -1280,11 +1283,12 @@ static void modrb_absorb(modrb_vm_t *vm, const char *what, int log) {
         }
 
         if (!state && RB_TYPE_P(text, T_STRING)) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s, "mod_rb: %s: %.*s",
-                         what, (int)RSTRING_LEN(text), RSTRING_PTR(text));
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                            "mod_rb: %s: %.*s", what, (int)RSTRING_LEN(text),
+                            RSTRING_PTR(text));
         } else {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                         "mod_rb: %s: (could not format exception)", what);
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                            "mod_rb: %s: (could not format exception)", what);
         }
 
         RB_GC_GUARD(text);
@@ -1367,16 +1371,22 @@ static void modrb_vm_aborted(modrb_vm_t *vm, const char *where) {
     modrb_absorb(vm, what, 1);
 
     if (failed) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                     "mod_rb: the app aborted %d times in %d s; serving 503 "
-                     "until httpd is restarted",
-                     n, MODRB_ABORT_WINDOW_SEC);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                        "mod_rb: the app aborted %d times in %d s; serving 503 "
+                        "until httpd is restarted",
+                        n, MODRB_ABORT_WINDOW_SEC);
     }
 
     apr_atomic_set32(&vm->ending,
                      failed ? MODRB_ENDING_FAILED : MODRB_ENDING_RESTART);
     apr_atomic_set32(&vm->stopping, 1);
-    modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+    apr_thread_mutex_lock(vm->sup_mutex);
+    vm->stop_by = apr_time_now() + apr_time_from_sec(MODRB_VM_STOP_SEC);
+    apr_thread_mutex_unlock(vm->sup_mutex);
+    if (!failed) {
+        modrb_abort_begun(vm->s); /* findings 55 and 56 */
+    }
+    modrb_vm_drain(vm, MODRB_HTTP_SERVICE_UNAVAILABLE);
     apr_queue_term(vm->queue);
 }
 
@@ -1476,17 +1486,17 @@ static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
                 sup->pending_n--;
                 modrb_start_record(sup->starts, now);
 
-                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                             "mod_rb: started a replacement for worker %d",
-                             w->index);
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                                "mod_rb: started a replacement for worker %d",
+                                w->index);
             }
 
             if (sup->pending_n > 0 && !modrb_start_allowed(sup->starts, now) &&
                 (sup->deferred_logged == 0 ||
                  now - sup->deferred_logged >=
                      apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC))) {
-                ap_log_error(
-                    APLOG_MARK, APLOG_CRIT, 0, vm->s,
+                modrb_log_error(
+                    MODRB_LOG_MARK, MODRB_LOG_CRIT, 0, vm->s,
                     "mod_rb: replacing %d Ruby worker(s) deferred: "
                     "%d replacements in %d s; next in %d s",
                     sup->pending_n, MODRB_RESPAWN_MAX, MODRB_RESPAWN_WINDOW_SEC,
@@ -1496,16 +1506,17 @@ static void modrb_supervise(modrb_vm_t *vm, modrb_sup_t *sup, VALUE list) {
 
             if (sup->live == 0 && !apr_atomic_read32(&vm->no_workers)) {
                 apr_atomic_set32(&vm->no_workers, 1);
-                ap_log_error(APLOG_MARK, APLOG_CRIT, 0, vm->s,
-                             "mod_rb: no live Ruby workers; requests get 503 "
-                             "until one is started");
-                modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+                modrb_log_error(
+                    MODRB_LOG_MARK, MODRB_LOG_CRIT, 0, vm->s,
+                    "mod_rb: no live Ruby workers; requests get 503 "
+                    "until one is started");
+                modrb_vm_drain(vm, MODRB_HTTP_SERVICE_UNAVAILABLE);
             }
 
             if (sup->live > 0 && apr_atomic_read32(&vm->no_workers)) {
                 apr_atomic_set32(&vm->no_workers, 0);
-                ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                             "mod_rb: Ruby workers available again");
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                                "mod_rb: Ruby workers available again");
                 /* The refusals counted since the last such line. */
                 modrb_refusals_flush(vm->s, MODRB_REFUSE_NO_WORKERS,
                                      "while no Ruby worker was alive");
@@ -1595,17 +1606,18 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             int state = 0;
 
             if (!ruby_executable_node(node, &state)) {
-                ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                             "mod_rb: ruby_options returned no executable node"
-                             " (state %d)",
-                             state);
+                modrb_log_error(
+                    MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                    "mod_rb: ruby_options returned no executable node"
+                    " (state %d)",
+                    state);
             } else {
                 state = ruby_exec_node(node);
 
                 if (state) {
-                    ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                                 "mod_rb: ruby_startup failed (state  %d)",
-                                 state);
+                    modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                                    "mod_rb: ruby_startup failed (state  %d)",
+                                    state);
                 }
             }
         }
@@ -1625,8 +1637,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                                    &state);
 
             if (state) {
-                ap_log_error(
-                    APLOG_MARK, APLOG_WARNING, 0, vm->s,
+                modrb_log_error(
+                    MODRB_LOG_MARK, MODRB_LOG_WARNING, 0, vm->s,
                     "mod_rb: could not restore default signal handlers");
                 rb_set_errinfo(Qnil);
             }
@@ -1643,8 +1655,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                                    &state);
 
             if (state) {
-                ap_log_error(APLOG_MARK, APLOG_WARNING, 0, vm->s,
-                             "mod_rb: could not set STDOUT.sync");
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_WARNING, 0, vm->s,
+                                "mod_rb: could not set STDOUT.sync");
                 rb_set_errinfo(Qnil);
             }
         }
@@ -1653,14 +1665,15 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         SetConsoleCtrlHandler(modrb_console_handler, TRUE);
 #endif /* ifdef WIN32 */
 
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s, "mod_rb: %s",
-                     ruby_description);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: %s", ruby_description);
 
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s, "mod_rb: app path: %s",
-                     vm->app_path ? vm->app_path : "(none)");
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: app path: %s",
+                        vm->app_path ? vm->app_path : "(none)");
         if (vm->app_path == NULL) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                         "mod_rb: no RubyApp configured");
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                            "mod_rb: no RubyApp configured");
         } else {
             int state = 0;
             VALUE app = rb_protect(modrb_load_app, (VALUE)vm, &state);
@@ -1668,10 +1681,10 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             if (state) {
                 modrb_log_exception(vm->s, "loading app");
             } else if (!rb_respond_to(app, rb_intern("call"))) {
-                ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                             "mod_rb: %s did not evaluate to an object "
-                             "responding to #call",
-                             vm->app_path);
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                                "mod_rb: %s did not evaluate to an object "
+                                "responding to #call",
+                                vm->app_path);
             } else {
                 /* After the app, so they resolve inside its bundle. */
                 rb_protect(modrb_require_libs, Qnil, &state);
@@ -1683,8 +1696,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                     modrb_app = app;
                     rb_gc_register_address(&modrb_app);
                     vm->app_loaded = 1;
-                    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                                 "mod_rb: loaded app from %s", vm->app_path);
+                    modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                                    "mod_rb: loaded app from %s", vm->app_path);
                 }
             }
         }
@@ -1727,14 +1740,14 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
                 }
             }
 
-            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                         "mod_rb: %d worker threads", sup.live);
+            modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                            "mod_rb: %d worker threads", sup.live);
 
             if (sup.live < n) {
-                ap_log_error(APLOG_MARK, APLOG_ERR, 0, vm->s,
-                             "mod_rb: only %d of %d worker threads started; "
-                             "retrying the rest",
-                             sup.live, n);
+                modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, vm->s,
+                                "mod_rb: only %d of %d worker threads started; "
+                                "retrying the rest",
+                                sup.live, n);
             }
 
             apr_thread_mutex_lock(vm->mutex);
@@ -1747,8 +1760,8 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
             RB_GC_GUARD(list);
         }
 
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                     "mod_rb: shutting down Ruby VM");
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: shutting down Ruby VM");
 
 #ifndef WIN32
         modrb_sig_give_back_end(vm, 0);
@@ -1758,9 +1771,14 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
         modrb_sig_give_back_end(vm, 1);
 #endif
 
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                     "mod_rb: VM thread stopped");
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: VM thread stopped");
     }
+
+    apr_thread_mutex_lock(vm->sup_mutex);
+    vm->ended = 1;
+    apr_thread_cond_broadcast(vm->ended_cond);
+    apr_thread_mutex_unlock(vm->sup_mutex);
 
     /* Finding 33: the app ended the VM and may restart. Plain C from here;
      * on worker/event this doesn't return. */
@@ -1772,6 +1790,30 @@ static void *APR_THREAD_FUNC modrb_vm_main(apr_thread_t *thread, void *data) {
     return NULL;
 }
 
+/*
+ * Finding 56: has the VM stopped, or does it by stop_by? An at_exit that never
+ * returns, or a request that can't be interrupted, would hold the process's end
+ * up for ever. On sup_mutex, not vm->mutex: under prefork this can run in a
+ * signal handler that interrupted modrb_vm_start's wait.
+ */
+static int modrb_vm_ended(modrb_vm_t *vm) {
+    apr_time_t now;
+    int ended;
+
+    apr_thread_mutex_lock(vm->sup_mutex);
+    if (vm->stop_by == 0) {
+        vm->stop_by = apr_time_now() + apr_time_from_sec(MODRB_VM_STOP_SEC);
+    }
+    while (!vm->ended && (now = apr_time_now()) < vm->stop_by) {
+        apr_thread_cond_timedwait(vm->ended_cond, vm->sup_mutex,
+                                  vm->stop_by - now);
+    }
+    ended = vm->ended;
+    apr_thread_mutex_unlock(vm->sup_mutex);
+
+    return ended;
+}
+
 static apr_status_t modrb_vm_stop(void *data) {
     modrb_vm_t *vm = data;
     apr_status_t rv;
@@ -1780,10 +1822,13 @@ static apr_status_t modrb_vm_stop(void *data) {
     /* A supervisor sleeping until the replacement window frees must not
      * hold shutdown up: wake it so it sees stopping. */
     modrb_sup_unblock(vm);
-    modrb_vm_drain(vm, HTTP_SERVICE_UNAVAILABLE);
+    modrb_vm_drain(vm, MODRB_HTTP_SERVICE_UNAVAILABLE);
     apr_queue_term(vm->queue);
 
     if (vm->thread != NULL) {
+        if (!modrb_vm_ended(vm)) {
+            modrb_vm_stuck(vm->s); /* httpd's child ends here */
+        }
         apr_thread_join(&rv, vm->thread);
     }
 
@@ -1793,7 +1838,7 @@ static apr_status_t modrb_vm_stop(void *data) {
     return APR_SUCCESS;
 }
 
-void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
+void modrb_vm_start(apr_pool_t *p, modrb_srv_t *s, const char *app_path,
                     int app_kind, int threads, int app_abort) {
     modrb_vm_t *vm = apr_pcalloc(p, sizeof(*vm));
     int depth = 0;
@@ -1809,15 +1854,17 @@ void modrb_vm_start(apr_pool_t *p, server_rec *s, const char *app_path,
     apr_thread_cond_create(&vm->cond, p);
     apr_thread_mutex_create(&vm->sup_mutex, APR_THREAD_MUTEX_DEFAULT, p);
     apr_thread_cond_create(&vm->sup_cond, p);
+    apr_thread_cond_create(&vm->ended_cond, p);
     /* Each live worker exits at most once before the supervisor collects
      * it, so RubyThreads entries are enough. */
     vm->exited = apr_pcalloc(p, sizeof(*vm->exited) * vm->threads);
-    if (ap_mpm_query(AP_MPMQ_MAX_THREADS, &depth) != APR_SUCCESS || depth < 1) {
+    depth = modrb_host_max_threads();
+    if (depth < 1) {
         depth = MODRB_QUEUE_FALLBACK;
     }
 
-    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "mod_rb: queue depth %d",
-                 depth);
+    modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, s,
+                    "mod_rb: queue depth %d", depth);
 
     apr_queue_create(&vm->queue, depth, p);
 

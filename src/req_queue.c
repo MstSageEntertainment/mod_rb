@@ -3,15 +3,19 @@
 
 /*
  * mod_rb - request records and the queue: the Apache side of the hand-off
- * to the Ruby workers. No Ruby headers: this file includes mod_rb.h only.
+ * to the Ruby workers. No Ruby headers. No httpd function either (per-vhost
+ * apps F4a): its log lines go through modrb_log_error, so the app process can
+ * link it too; and no httpd header (F4s): it includes modrb_core.h only.
  */
 
-#include "mod_rb.h"
+#include "modrb_core.h"
 
+#include "apr_portable.h" /* apr_os_file_put */
+#ifdef _WIN32
+#include <windows.h> /* CreateFileW, MultiByteToWideChar */
+#endif
 #include <stdlib.h> /* malloc, free */
 #include <string.h> /* memcpy */
-
-APLOG_USE_MODULE(rb);
 
 /* The child's VM, set once by modrb_vm_start (rb_vm.c) after the workers
  * exist; read only here. */
@@ -46,8 +50,8 @@ void modrb_vm_drain(modrb_vm_t *vm, int status) {
     }
 
     if (n > 0) {
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, vm->s,
-                     "mod_rb: drained %d queued request(s)", n);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, vm->s,
+                        "mod_rb: drained %d queued request(s)", n);
     }
 }
 
@@ -134,7 +138,7 @@ static const char *const modrb_refusal_text[MODRB_REFUSE_COUNT] = {
 static volatile apr_uint32_t modrb_refused[MODRB_REFUSE_COUNT];
 static volatile apr_uint64_t modrb_refused_logged[MODRB_REFUSE_COUNT];
 
-void modrb_refusal_note(server_rec *s, modrb_refusal_t why) {
+void modrb_refusal_note(modrb_srv_t *s, modrb_refusal_t why) {
     apr_uint64_t window =
         (apr_uint64_t)apr_time_from_sec(MODRB_RESPAWN_WINDOW_SEC);
     apr_uint64_t now;
@@ -155,10 +159,10 @@ void modrb_refusal_note(server_rec *s, modrb_refusal_t why) {
     /* Finding 33: the one error line was logged when the app failed; each
      * refused request only at debug. */
     if (why == MODRB_REFUSE_FAILED) {
-        ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, s,
-                     "mod_rb: refused a request with 503: %s; serving 503 "
-                     "until httpd is restarted",
-                     modrb_refusal_text[why]);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_DEBUG, 0, s,
+                        "mod_rb: refused a request with 503: %s; serving 503 "
+                        "until httpd is restarted",
+                        modrb_refusal_text[why]);
         return;
     }
 
@@ -176,16 +180,16 @@ void modrb_refusal_note(server_rec *s, modrb_refusal_t why) {
 
     n = apr_atomic_xchg32(&modrb_refused[why], 0);
     if (n > 0) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
-                     "mod_rb: refused %u request(s) with 503: %s (at most "
-                     "one such line per %d s; the rest are counted)",
-                     n, modrb_refusal_text[why], MODRB_RESPAWN_WINDOW_SEC);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_ERR, 0, s,
+                        "mod_rb: refused %u request(s) with 503: %s (at most "
+                        "one such line per %d s; the rest are counted)",
+                        n, modrb_refusal_text[why], MODRB_RESPAWN_WINDOW_SEC);
     }
 }
 
 /* Log the count still pending for one reason, and let the next refusal
  * log at once. */
-void modrb_refusals_flush(server_rec *s, modrb_refusal_t why,
+void modrb_refusals_flush(modrb_srv_t *s, modrb_refusal_t why,
                           const char *when) {
     apr_uint32_t n;
 
@@ -197,14 +201,14 @@ void modrb_refusals_flush(server_rec *s, modrb_refusal_t why,
     apr_atomic_set64(&modrb_refused_logged[why], 0);
 
     if (n > 0) {
-        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
-                     "mod_rb: refused %u more request(s) with 503 (%s) %s", n,
-                     modrb_refusal_text[why], when);
+        modrb_log_error(MODRB_LOG_MARK, MODRB_LOG_NOTICE, 0, s,
+                        "mod_rb: refused %u more request(s) with 503 (%s) %s",
+                        n, modrb_refusal_text[why], when);
     }
 }
 
 /* When the child stops: every reason's pending count. */
-void modrb_refusals_flush_all(server_rec *s) {
+void modrb_refusals_flush_all(modrb_srv_t *s) {
     int why;
 
     for (why = MODRB_REFUSE_NONE + 1; why < MODRB_REFUSE_COUNT; why++) {
@@ -213,7 +217,8 @@ void modrb_refusals_flush_all(server_rec *s) {
     }
 }
 
-modrb_req_t *modrb_req_create(request_rec *r) {
+modrb_req_t *modrb_req_create(apr_pool_t *pool, modrb_srv_t *s,
+                              const char *what) {
     apr_pool_t *own;
     modrb_req_t *req;
 
@@ -223,12 +228,11 @@ modrb_req_t *modrb_req_create(request_rec *r) {
 
     req = apr_pcalloc(own, sizeof(*req));
     req->own = own;
-    req->pool = r->pool;
-    req->r = r;
-    req->s = r->server;
-    /* Escaped: it goes into error-log lines after the commit. */
-    req->what =
-        ap_escape_logitem(own, apr_pstrcat(own, r->method, " ", r->uri, NULL));
+    req->pool = pool;
+    req->s = s;
+    /* In own: it goes into error-log lines after the commit, when pool may
+     * be gone. */
+    req->what = apr_pstrdup(own, what);
     /* queued is set by the handler once the body has been read: RubyTimeout
      * measures the app, not the upload (finding 30). */
     apr_atomic_set32(&req->refs, 2);
@@ -324,6 +328,193 @@ apr_status_t modrb_input_read(modrb_input_t *in, apr_off_t pos, char *dst,
     rv = apr_file_read_full(in->file, dst, n, got);
 
     return rv == APR_SUCCESS || *got == n ? APR_SUCCESS : rv;
+}
+
+#ifdef _WIN32
+/* apr_os_file_put registers no cleanup on Windows (apr 1.7 file_io/win32/
+ * open.c:628-668): close the handle with the pool. A second close after an
+ * explicit apr_file_close is a no-op (the handle is INVALID by then). */
+static apr_status_t modrb_spool_cleanup(void *data) {
+    return apr_file_close(data);
+}
+#endif
+
+/*
+ * A new spool file in dir, open for reading and writing, that no other
+ * process can open and that goes away with its last handle.
+ *
+ * Windows (finding 43): CreateFileW with share mode 0, so every other open
+ * fails with a sharing violation while mod_rb holds it, an administrator's
+ * included (APR's open always shares read, write and delete). CREATE_NEW
+ * under a random name (retried if it exists), FILE_FLAG_DELETE_ON_CLOSE (the
+ * OS deletes it also when the process dies), FILE_ATTRIBUTE_TEMPORARY. Who
+ * may create names in dir is still dir's ACL; the file inherits it.
+ *
+ * Elsewhere mkstemp creates it 0600 and it is unlinked at once, as Puma does
+ * (client.rb:609-614).
+ */
+apr_status_t modrb_spool_create(apr_pool_t *p, const char *dir,
+                                apr_file_t **f) {
+#ifdef _WIN32
+    unsigned char rnd[8];
+    apr_status_t rv = APR_SUCCESS;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int tries;
+
+    for (tries = 0; tries < 16 && h == INVALID_HANDLE_VALUE; tries++) {
+        const char *name;
+        int wlen;
+        wchar_t *w;
+
+        rv = apr_generate_random_bytes(rnd, sizeof(rnd));
+        if (rv != APR_SUCCESS) {
+            return rv;
+        }
+        name = apr_psprintf(p, "%s/mod_rb-%02x%02x%02x%02x%02x%02x%02x%02x",
+                            dir, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5],
+                            rnd[6], rnd[7]);
+        wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+                                   NULL, 0);
+        if (wlen == 0) {
+            return APR_FROM_OS_ERROR(ERROR_NO_UNICODE_TRANSLATION);
+        }
+        w = apr_palloc(p, wlen * sizeof(wchar_t));
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, w, wlen);
+
+        h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                        NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+
+            rv = APR_FROM_OS_ERROR(e);
+            if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) {
+                return rv;
+            }
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        return rv;
+    }
+
+    rv = apr_os_file_put(
+        f, &h, APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_BINARY, p);
+    if (rv != APR_SUCCESS) {
+        CloseHandle(h);
+        return rv;
+    }
+    apr_pool_cleanup_register(p, *f, modrb_spool_cleanup,
+                              apr_pool_cleanup_null);
+
+    return APR_SUCCESS;
+#else
+    char *tmpl = apr_pstrcat(p, dir, "/mod_rb-XXXXXX", NULL);
+    apr_status_t rv =
+        apr_file_mktemp(f, tmpl,
+                        APR_FOPEN_CREATE | APR_FOPEN_READ | APR_FOPEN_WRITE |
+                            APR_FOPEN_EXCL | APR_FOPEN_BINARY,
+                        p);
+
+    if (rv == APR_SUCCESS) {
+        rv = apr_file_remove(tmpl, p);
+        if (rv != APR_SUCCESS) {
+            apr_file_close(*f);
+        }
+    }
+
+    return rv;
+#endif
+}
+
+/* From memory to a spool file in dir, once the body outgrows the memory
+ * limit (or from the start, when its length says it will). */
+modrb_spool_rc_t modrb_input_spool(modrb_input_t *in, const char *dir,
+                                   apr_status_t *rv) {
+    *rv = APR_SUCCESS;
+
+    if (dir == NULL) {
+        return MODRB_SPOOL_NONE;
+    }
+
+    *rv = modrb_spool_create(in->own, dir, &in->file);
+    if (*rv == APR_SUCCESS && in->len > 0) {
+        *rv = apr_file_write_full(in->file, in->mem, (apr_size_t)in->len, NULL);
+    }
+
+    if (*rv != APR_SUCCESS) {
+        return MODRB_SPOOL_FAILED;
+    }
+
+    in->mem = NULL; /* its bytes stay in in->own: at most the limit */
+    return MODRB_SPOOL_OK;
+}
+
+/* Append n bytes of body: to memory while it fits in limit, else to a spool
+ * file in dir. Memory grows by doubling, so a body of unknown length costs
+ * at most twice the limit before it is spooled. */
+modrb_spool_rc_t modrb_input_append(modrb_input_t *in, apr_off_t limit,
+                                    const char *dir, const char *data,
+                                    apr_size_t n, apr_status_t *rv) {
+    *rv = APR_SUCCESS;
+
+    if (in->file == NULL && in->len + (apr_off_t)n > limit) {
+        modrb_spool_rc_t rc = modrb_input_spool(in, dir, rv);
+
+        if (rc != MODRB_SPOOL_OK) {
+            return rc;
+        }
+    }
+
+    if (in->file != NULL) {
+        *rv = apr_file_write_full(in->file, data, n, NULL);
+        if (*rv != APR_SUCCESS) {
+            return MODRB_SPOOL_FAILED;
+        }
+    } else {
+        apr_size_t need = (apr_size_t)in->len + n;
+
+        if (need > in->mem_cap) {
+            apr_size_t cap = in->mem_cap * 2;
+            char *mem;
+
+            if (cap < need) {
+                cap = need < 8192 ? 8192 : need;
+            }
+            if ((apr_off_t)cap > limit) {
+                cap = (apr_size_t)limit;
+            }
+
+            mem = apr_palloc(in->own, cap);
+            if (in->len > 0) {
+                memcpy(mem, in->mem, (apr_size_t)in->len);
+            }
+            in->mem = mem;
+            in->mem_cap = cap;
+        }
+
+        memcpy(in->mem + in->len, data, n);
+    }
+
+    in->len += (apr_off_t)n;
+
+    return MODRB_SPOOL_OK;
+}
+
+const char *modrb_file_rc_text(modrb_file_rc_t rc) {
+    switch (rc) {
+    case MODRB_FILE_OK:
+        return "ok";
+    case MODRB_FILE_RELATIVE:
+        return "not an absolute path";
+    case MODRB_FILE_NOT_FOUND:
+        return "no such file";
+    case MODRB_FILE_NOT_REGULAR:
+        return "not a regular file";
+    case MODRB_FILE_OUTSIDE:
+        return "outside every RubySendfileRoot";
+    default:
+        return "could not be opened";
+    }
 }
 
 /*

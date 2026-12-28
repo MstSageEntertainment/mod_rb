@@ -78,10 +78,22 @@ It runs these steps, one at a time:
 |---|---|
 | preflight | a clean working copy and the toolchain; with `-Tag`, also no version suffix and a single clean revision |
 | build | no warnings; the DLL's ProductVersion matches `version.h` and `svnversion` |
-| format | the sources match `.clang-format` |
-| boundary | the Ruby C API stays in `rb_vm.c` and `rb_rack.c` |
+| wire | the wire codec's test program (`modrb_wire_test`) passes, built on Windows and on Linux with no warnings |
+| host | the app process's tests (`modrb_host`, `test/host/rows.rb`) pass on Windows and on Linux; without the load tests, which run only with `--load SECS` |
+| host-asan | the same tests pass on Linux with AddressSanitizer and it reports nothing; without `slow-client`, a 150 s pause, and without the memory limits, which would measure AddressSanitizer itself |
+| watch | `modrb_watch`'s tests (`test/watch/rows.rb`) pass on Windows and on Linux, there also with AddressSanitizer: the app is started again after every kind of end, at the documented delays, until it is given up; nothing it started is left before the next start or at the end; the startup input, another build of `modrb_host` and the end of httpd's parent; and no secret in an environment block, a command line or the log. On Windows also: the messages of httpd's parent, malformed ones too; the app stays while an httpd child of its generation lives; no child can leave the job object; no handle but the intended ones reaches the app; and no handle is lost in 50 restarts |
+| format | the sources, the app process's test programs and the module's test build match `.clang-format` |
+| boundary | the Ruby C API stays in `rb_vm.c` and `rb_rack.c`; the core (`rb_vm.c`, `rb_rack.c`, `req_queue.c`, through `modrb_core.h`) reaches no httpd header and uses no httpd name or symbol; `wire.c` is plain C, with no Ruby, httpd or APR name; the app process's own files (`host_*.c` but `host_httpd.c`, and `wire_sock.c`) reach no Ruby or httpd header, name or symbol, and `modrb_host` does not need `libhttpd`; `modrb_watch` has nothing of Ruby, httpd or APR and needs only libc, on Windows only the system's and the C runtime's DLLs; the supervisor (`app_sup*.c`) and the handoff (`app_conn.c`) reach no Ruby header, name or symbol |
 | exports | the module exports `rb_module` only |
 | config | `httpd -t` on generated configs: a `RubyPassEnv` source written as `${...}` or undefined, or a `RubyEnv`/`RubyPassEnv` name written as `${...}`, is refused without printing the value; the correct form passes; a started instance logs a count of variables, never a name |
+| passenv | which value a `RubyPassEnv` line gets, and when it is refused: in a `<VirtualHost>` the value its source has at that line, unless another virtual host set it; in the main config the last one in the whole config, unless a virtual host has an app; also in included files, containers and macros, with names in another case, from `.htaccess`, after a graceful restart, and never printed or shown by mod_info; on Windows, that a name or value over its length limit is refused and one at the limit reaches the app; on Windows and on Linux, through `mod_rb_test.so`. The mod_dotenv tests use httpd's own copy, or `-DotEnv`/`-DotEnvLinux`; without one of the kind a test needs (one that tells `Define` where its line stands, or an older one) they say SKIP |
+| vhostapp | a `RubyApp` in a `<VirtualHost>`: which directives it takes there, what it gets from the main config, what is refused, and that its locations are answered by it, never by the main config's app; on Windows and on Linux |
+| appprocess | what mod_rb needs to start a virtual host's app: `cmake --install` puts `modrb_host` and `modrb_watch` beside `mod_rb.so`, mod_rb finds it there and nowhere else, and a missing one is a config error only when a `<VirtualHost>` has an app; the environment built for it is exactly the documented list plus the app's `RubyEnv`, holds no `RubyPassEnv` value, and a real `modrb_host` starts with it; on Windows and on Linux |
+| supervisor | httpd's parent and the processes of its virtual hosts' apps (`test/supervisor`), on Windows and on Linux, there under event and prefork: each app gets its own process and variables, nothing starts under `httpd -t`; the app or its watcher killed, exit codes that would end httpd, a failed load and the sixth failure, while the other apps answer; restarts with a request running, SIGHUP, stop, a killed parent, `httpd -X` and mod_rb taken out of the config leave no process and no socket file behind; a watcher that hangs doesn't hold httpd up; httpd's children can't write an app's state; and no secret in a command line, an environment block, a file or the log. On Windows also: the apps keep their processes over a crash of the main app and over an abort, unless a setting or a variable's value changed; restarts while a child is starting; no handle too many in a watcher, an app or httpd's child, and none lost in 50 restarts; a live socket file is never removed |
+| handoff | requests to a virtual host's app (`test/handoff/rows.rb`), on Windows and on Linux, there under event and prefork: the same answers as from the same app in the main config, uploads, streams and files too, with the same log lines for files; no file from a `RubySendfileRoot` set outside its virtual host; a stream that a graceful restart doesn't cut; 503 only while nothing was sent, 502 and 504 after that, each with the app called at most once; a process that ends while it is sent the request body; a client that has gone; and no token or secret in the logs |
+| applog | the log lines of virtual hosts' apps (`test/applog/rows.rb`), on Windows and on Linux, there under event and prefork: each in its own virtual host's log and in no other, the same text as from the main config's app, what an app wrote just before its end, `RubyOutputLevel` against `LogLevel`; and a log program: entries that can't mix, one that reads nothing, one that httpd has ended; on Linux syslog, read back from the journal: facility, tag, level and process id; no token or secret in the logs |
+| abort | how an httpd child ends when the main config's app ends its Ruby VM and when httpd stops or restarts (`test/abort/rows.rb`), on Windows and on Linux, there under event and prefork, and under worker what differs: also with an `at_exit` that never returns, the child ends within its limit, a new one serves, and one abort is counted. On Linux with threads: a slow download is finished, one that takes too long is cut with a log line; under event an idle connection doesn't delay the new child, and connections of every kind are counted once |
+| rows-vhost | every row of the test app, heavy ones too, against it as a virtual host's app (`test/vhost/rows.rb`), with the main app's config lines moved into the `<VirtualHost>`; on Windows and on Linux, there under event and prefork; a row that wasn't tested is a failure, unless the script lists it with the reason |
 | rows-win | the test app's rows on Windows, plus the startup version line |
 | file-win | the test app loaded as a Ruby file (`-D FILE_MODE`) on a subset of the rows: each passes, the log names the Ruby file and shows no config.ru-mode line, and the app's own Gemfile is the one in use |
 | lint-win | the rows under `Rack::Lint` |
@@ -90,7 +102,10 @@ It runs these steps, one at a time:
 | linux-event, linux-prefork | the rows on Linux under both MPMs |
 
 Then it prints a `sudo` command for `test/rails/check/linux-root.sh`: the
-Linux rows with a root parent and an unprivileged `User`, under both MPMs.
+Linux rows with a root parent and an unprivileged `User`, under both MPMs, and
+the account of a virtual host's app, its watcher and its socket. Its row with a
+`.env` that only root can read needs a mod_dotenv: `-DotEnvLinux` puts it into
+the command.
 Run that command, then feed its output back:
 
 ```powershell
@@ -104,7 +119,16 @@ codes:
 - 1: any step failed;
 - 2: only the root run is missing.
 
-The script assumes the project's test machine: a WSL distribution named
+`test/supervisor/service.ps1` is run by hand after a change to the supervisor on
+Windows, from an elevated PowerShell. It makes a service of its own under a virtual
+account, checks the accounts, who may open the sockets and the shared memory, a
+restart and the stops, and removes everything again:
+
+```powershell
+pwsh -NoProfile -File test\supervisor\service.ps1
+```
+
+The release check assumes the project's test machine: a WSL distribution named
 `archlinux` for the Linux steps, results under `C:\var\log\mod_rb-release\`,
 and a machine-wide timing lock. Adjust those before using it elsewhere.
 

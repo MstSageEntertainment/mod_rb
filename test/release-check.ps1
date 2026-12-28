@@ -8,11 +8,12 @@
 # with a root parent needs sudo, so it prints that command; feed its output
 # back with -RootResult.
 #
-#   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR] [-Fns DIR]
+#   pwsh -File test\release-check.ps1 [-Only s,...] [-Skip s,...] [-NoWsl] [-AllowDirty] [-Tag] [-Out DIR] [-Fns DIR] [-DotEnv SO,...] [-DotEnvLinux SO,...]
 #   pwsh -File test\release-check.ps1 -RootResult C:\var\log\mod_rb-release\<run>\linux-root.txt
 #
-# Steps: preflight build format boundary exports config rows-win file-win lint-win
-#        crash-win handles-win linux-event linux-prefork (+ linux-root through
+# Steps: preflight build wire host host-asan watch format boundary exports config
+#        passenv vhostapp appprocess supervisor handoff applog abort rows-vhost rows-win
+#        file-win lint-win crash-win handles-win linux-event linux-prefork (+ linux-root through
 #        -RootResult)
 # Results: C:\var\log\mod_rb-release\r<rev>-<yyyymmdd-HHmm>\ (each step's log,
 # results.json, summary.md). Exit 0 all passed, 1 any FAIL, 2 only the root
@@ -34,18 +35,24 @@ param(
     [string]$Out,
     [string]$RootResult,
     # The folder holding vsdev.ps1 (the MSVC environment for the build step).
-    [string]$Fns = $env:MODRB_FNS
+    [string]$Fns = $env:MODRB_FNS,
+    # mod_dotenv builds for the passenv step and linux-root, one of each kind at most
+    # (default: the one among httpd's modules, if any).
+    [string[]]$DotEnv = @(),
+    [string[]]$DotEnvLinux = @()
 )
 $ErrorActionPreference = 'Continue'
 $PSNativeCommandUseErrorActionPreference = $false
+# pwsh -File hands over a,b as one string.
+$DotEnv = @($DotEnv -split ',' | Where-Object { $_ }); $DotEnvLinux = @($DotEnvLinux -split ',' | Where-Object { $_ })
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
 $WslRoot = '/mnt/' + $Root.Substring(0, 1).ToLower() + ($Root.Substring(2) -replace '\\', '/')
 $env:PATH = "C:\opt\ruby\current\bin;$env:PATH"
 . "$Root\test\rails\check\fixture.ps1"
 
-$AllSteps = @('preflight', 'build', 'format', 'boundary', 'exports', 'config', 'rows-win', 'file-win', 'lint-win', 'crash-win', 'handles-win', 'linux-event', 'linux-prefork')
+$AllSteps = @('preflight', 'build', 'wire', 'host', 'host-asan', 'watch', 'format', 'boundary', 'exports', 'config', 'passenv', 'vhostapp', 'appprocess', 'supervisor', 'handoff', 'applog', 'abort', 'rows-vhost', 'rows-win', 'file-win', 'lint-win', 'crash-win', 'handles-win', 'linux-event', 'linux-prefork')
 # Rough durations (s), for the soak window.
-$Est = @{ preflight = 10; build = 120; format = 10; boundary = 60; exports = 5; config = 15; 'rows-win' = 240; 'file-win' = 90; 'lint-win' = 240
+$Est = @{ preflight = 10; build = 120; wire = 30; host = 600; 'host-asan' = 180; watch = 660; format = 10; boundary = 60; exports = 5; config = 15; passenv = 60; vhostapp = 60; appprocess = 90; supervisor = 840; handoff = 540; applog = 300; abort = 1200; 'rows-vhost' = 420; 'rows-win' = 240; 'file-win' = 90; 'lint-win' = 240
           'crash-win' = 240; 'handles-win' = 90; 'linux-event' = 600; 'linux-prefork' = 600 }
 # The Lint-everything run's known failures: Lint's InputWrapper has no rewind
 # (Rack 3 doesn't require it); Rails reads a chunked body whole to learn its
@@ -258,10 +265,118 @@ $Steps['build'] = {
     else { @{ status = 'PASS'; detail = "mod_rb.so $h ($pv), no warnings" } }
 }
 
+# Per-vhost apps, finding 3: the wire codec's test program, the Windows build
+# (made by the build step) and the Linux one (test/wire/linux-wire.sh).
+$Steps['wire'] = {
+    $exe = "$Root\build\modrb_wire_test.exe"
+    $o = Invoke-Logged 'wire' {
+        '== windows'
+        if (Test-Path $exe) { & $exe; "exit $LASTEXITCODE" } else { "no $exe" }
+        if (-not $NoWsl) {
+            '== linux'
+            wsl.exe -d archlinux -- bash "$WslRoot/test/wire/linux-wire.sh"
+            "exit $LASTEXITCODE"
+        }
+    }
+    $exits = @($o | Select-String '^exit (\d+)$' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+    $sums = @($o | Select-String '^(PASS|FAIL): \d+ checks' | ForEach-Object { $_.Line })
+    $want = if ($NoWsl) { 1 } else { 2 }
+    $names = @('windows', 'linux')
+    $d = (@(for ($i = 0; $i -lt $sums.Count; $i++) { "$($names[$i]) $($sums[$i])" }) -join '; ')
+    if ($NoWsl) { $d += '; linux skipped (-NoWsl)' }
+    if ($exits.Count -eq $want -and -not ($exits -ne 0) -and $sums.Count -eq $want -and -not ($sums -match '^FAIL')) { @{ status = 'PASS'; detail = $d } }
+    else { @{ status = 'FAIL'; detail = "$d; exits $($exits -join ', ')$(if (Test-Path $exe) { '' } else { '; no modrb_wire_test.exe' })" } }
+}
+
+# Per-vhost apps, finding 4b: the app process's tests (test/host/rows.rb),
+# without the load tests: the Windows build (made by the build step) and the
+# Linux one (test/host/linux-host.sh).
+function Get-HostResult($lines, [string[]]$Names) {
+    $exits = @($lines | Select-String '^exit (-?\d+)$' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+    $ends = @($lines | Select-String '^(ALL PASS|\d+ FAILED)$' | ForEach-Object { $_.Line })
+    $fails = @($lines | Where-Object { $_ -match '^FAIL ' })
+    $parts = @(); $n = 0; $i = -1
+    foreach ($l in $lines) {
+        if ($l -match '^== ') { $i++; $n = 0 }
+        elseif ($l -match '^PASS ') { $n++ }
+        elseif ($l -match '^exit ' -and $i -ge 0) { $parts += "$($Names[$i]) $n PASS" }
+    }
+    $d = $parts -join '; '
+    if ($fails) { $d += "; $($fails.Count) FAIL: " + (($fails | Select-Object -First 3 | ForEach-Object { $_.Substring(5, [Math]::Min(70, $_.Length - 5)) }) -join '; ') }
+    $ok = $exits.Count -eq $Names.Count -and -not ($exits -ne 0) -and $ends.Count -eq $Names.Count -and -not ($ends -ne 'ALL PASS') -and -not $fails
+    if (-not $ok) { $d += "; exits $($exits -join ', '); ends '$($ends -join "', '")'" }
+    @{ ok = $ok; detail = $d }
+}
+$Steps['host'] = {
+    $exe = "$Root\build\modrb_host.exe"; $client = "$Root\build\modrb_host_test.exe"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'linux' }
+    $o = Invoke-Logged 'host' {
+        '== windows'
+        if ((Test-Path $exe) -and (Test-Path $client)) {
+            # The APR DLLs are httpd's.
+            $path = $env:PATH; $env:PATH = "$(Split-Path $FxHttpd);$path"
+            try { ruby "$Root\test\host\rows.rb" $exe $client "$Root\test\host\app.rb"; "exit $LASTEXITCODE" } finally { $env:PATH = $path }
+        } else { "no $exe or $client" }
+        if (-not $NoWsl) {
+            '== linux'
+            wsl.exe -d archlinux -- bash "$WslRoot/test/host/linux-host.sh"
+            "exit $LASTEXITCODE"
+        }
+    }
+    $r = Get-HostResult $o $names
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+
+# The same tests on Linux with AddressSanitizer (linux-host.sh --asan), without
+# slow-client, a 150 s pause. The script's last line says whether ASan reported.
+$Steps['host-asan'] = {
+    $o = Invoke-Logged 'host-asan' {
+        '== linux'
+        wsl.exe -d archlinux -- bash "$WslRoot/test/host/linux-host.sh" --asan
+        "exit $LASTEXITCODE"
+    }
+    $r = Get-HostResult $o @('linux')
+    $a = @($o | Where-Object { $_ -match '^asan: ' }) | Select-Object -Last 1
+    if (-not $a) { $a = 'asan: no result line' }
+    @{ status = $(if ($r.ok -and $a -eq 'asan: no reports') { 'PASS' } else { 'FAIL' }); detail = "$($r.detail); $a" }
+}
+
+# Per-vhost apps, finding 6: modrb_watch's tests (test/watch/rows.rb): the
+# Windows build (made by the build step), the Linux one, and that again with
+# AddressSanitizer.
+$Steps['watch'] = {
+    $programs = @('modrb_watch', 'modrb_watch_test', 'modrb_host', 'modrb_host_test' | ForEach-Object { "$Root\build\$_.exe" })
+    $names = @('windows'); if (-not $NoWsl) { $names += 'linux', 'asan' }
+    $o = Invoke-Logged 'watch' {
+        '== windows'
+        if (@($programs | Where-Object { -not (Test-Path $_) })) { "not built: $($programs -join ', ')" }
+        else {
+            # The APR DLLs are httpd's.
+            $path = $env:PATH; $env:PATH = "$(Split-Path $FxHttpd);$path"
+            try { ruby "$Root\test\watch\rows.rb" @programs; "exit $LASTEXITCODE" } finally { $env:PATH = $path }
+        }
+        if (-not $NoWsl) {
+            '== linux'
+            wsl.exe -d archlinux -- bash "$WslRoot/test/watch/linux-watch.sh"
+            "exit $LASTEXITCODE"
+            '== asan'
+            wsl.exe -d archlinux -- bash "$WslRoot/test/watch/linux-watch.sh" --asan
+            "exit $LASTEXITCODE"
+        }
+    }
+    $r = Get-HostResult $o $names
+    $m = @($o | Where-Object { $_ -match '^PASS idle: memory : ' } | ForEach-Object { $_ -replace '^.* : ' })
+    if ($NoWsl) { return @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = "$($r.detail); linux skipped (-NoWsl); one idle: $m" } }
+    $a = @($o | Where-Object { $_ -match '^asan: ' }) | Select-Object -Last 1
+    if (-not $a) { $a = 'asan: no result line' }
+    @{ status = $(if ($r.ok -and $a -eq 'asan: no reports') { 'PASS' } else { 'FAIL' }); detail = "$($r.detail); $a; one idle: windows $($m[0]); linux $($m[1])" }
+}
+
 $Steps['format'] = {
     $cf = "$env:VCINSTALLDIR\Tools\Llvm\x64\bin\clang-format.exe"
     if (-not (Test-Path $cf)) { return @{ status = 'FAIL'; detail = "no $cf" } }
-    $files = Get-ChildItem "$Root\src\*.c", "$Root\src\*.h"
+    $files = Get-ChildItem "$Root\src\*.c", "$Root\src\*.h", "$Root\test\host\*.c", "$Root\test\config\*.c"
     $o = Invoke-Logged 'format' { foreach ($f in $files) { & $cf --dry-run $f.FullName } }
     $w = @($o | Select-String -Pattern 'warning:')
     $bad = @($w | ForEach-Object { ($_.Line -split ':')[1] } | Sort-Object -Unique)
@@ -276,7 +391,7 @@ $Steps['boundary'] = {
     $tmp = Join-Path $env:TEMP "mod_rb-release-$RunId"; New-Item -ItemType Directory -Force $tmp | Out-Null
     $found = @()
     $o = Invoke-Logged 'boundary' {
-        foreach ($s in 'mod_rb', 'req_queue', 'app_abort', 'output') {
+        foreach ($s in 'mod_rb', 'app_abort', 'output', 'req_view', 'host_httpd', 'app_proc', 'app_conn', 'app_sup', 'app_sup_win') {
             "== $s"
             $inc = @(cl @f /showIncludes /Zs "$Root\src\$s.c" 2>&1 | Select-String 'including file:.*ruby')
             $inc | ForEach-Object { "ruby header: $($_.Line)" }
@@ -290,14 +405,119 @@ $Steps['boundary'] = {
                 ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
             $names | ForEach-Object { "ruby name: $_" }
         }
+        # Per-vhost apps, finding 3: wire.c is plain C (it builds into the app
+        # process too), so no Ruby name and no httpd or APR name either.
+        '== wire'
+        cl @f /P "/Fi$tmp\wire.i" "$Root\src\wire.c" 2>&1 | Out-Null
+        if (-not (Test-Path "$tmp\wire.i") -or -not (Select-String -Path "$tmp\wire.i" -Pattern 'modrb_wire_order_step' -Quiet)) {
+            'wire name: (preprocessing wire.c failed; nothing checked)'
+        } else {
+            (Get-Content "$tmp\wire.i" -Raw) -replace '"(?:[^"\\]|\\.)*"', '""' |
+                Select-String -CaseSensitive -AllMatches '\b(rb_\w+|RUBY_\w+|ruby_\w+|VALUE|Qnil|RSTRING_\w+|RB_\w+|ap_\w+|AP_\w+|apr_\w+|APR_\w+|request_rec|server_rec)\b' |
+                ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | ForEach-Object { "wire name: $_" }
+        }
         # Only rb_vm.c and rb_rack.c include rb_internal.h.
         Get-ChildItem "$Root\src\*.c", "$Root\src\*.h" | Where-Object { $_.Name -notin 'rb_vm.c', 'rb_rack.c' } |
             Select-String -Pattern '#\s*include\s+"rb_internal\.h"' | ForEach-Object { "rb_internal.h included by $($_.Filename)" }
+        # The core (rb_vm.c, rb_rack.c, req_queue.c) builds into the app process
+        # too: no httpd header (per-vhost apps F4s; APR's, in the same directory,
+        # are allowed), no httpd name after preprocessing, and its objects
+        # import no ap_ symbol (finding 2b, 4a) and no longer rb_module (F4s).
+        # req_queue.c has no Ruby header or name either.
+        $httpdInc = @($f | Where-Object { $_ -match '^[-/]I.*httpd' } | ForEach-Object { [regex]::Escape(($_ -replace '^[-/]I', '').TrimEnd('\', '/')) })
+        if (-not $httpdInc) { 'httpd header: (no httpd include directory in the compile command; nothing checked)' }
+        foreach ($s in 'rb_vm', 'rb_rack', 'req_queue') {
+            "== $s (core)"
+            $inc = @(cl @f /showIncludes /Zs "$Root\src\$s.c" 2>&1 | Select-String 'including file:\s*(.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            # An empty result must not pass: the file must reach the core's header.
+            if (-not ($inc -match 'modrb_core\.h$')) { "httpd header: (reading $s.c's includes failed; nothing checked)" }
+            foreach ($d in $httpdInc) {
+                $inc | Where-Object { $_ -match "^$d\\" -and (Split-Path $_ -Leaf) -notmatch '^(apr|apu)' } | ForEach-Object { "httpd header in ${s}.c: $_" }
+            }
+            if ($s -eq 'req_queue') { $inc | Where-Object { $_ -match 'ruby' } | ForEach-Object { "ruby header: $_" } }
+            cl @f /P "/Fi$tmp\$s.i" "$Root\src\$s.c" 2>&1 | Out-Null
+            if (-not (Test-Path "$tmp\$s.i") -or -not (Select-String -Path "$tmp\$s.i" -Pattern 'modrb_vm_drain' -Quiet)) {
+                "httpd name: (preprocessing $s.c failed; nothing checked)"
+            } else {
+                $text = (Get-Content "$tmp\$s.i" -Raw) -replace '"(?:[^"\\]|\\.)*"', '""'
+                $text | Select-String -CaseSensitive -AllMatches '\b(ap_\w+|AP_\w+|APLOG_\w+|HTTP_\w+|MAX_STRING_LEN|server_rec|request_rec|conn_rec|rb_module)\b' |
+                    ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | ForEach-Object { "httpd name in ${s}.c: $_" }
+                if ($s -eq 'req_queue') {
+                    $text | Select-String -CaseSensitive -AllMatches '\b(rb_\w+|RUBY_\w+|ruby_\w+|VALUE|Qnil|Qtrue|Qfalse|RSTRING_\w+|RB_\w+)\b' |
+                        ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | ForEach-Object { "ruby name: $_" }
+                }
+            }
+            $obj = "$Root\build\CMakeFiles\mod_rb.dir\src\$s.c.obj"
+            $undef = @(if (Test-Path $obj) { dumpbin /nologo /symbols $obj | Select-String 'UNDEF\s.*External\s+\|\s+(?:__imp_)?(\w+)' |
+                    ForEach-Object { $_.Matches[0].Groups[1].Value } })
+            # An empty result must not pass: the object must import APR.
+            if (-not ($undef -match '^apr_')) { "httpd symbol: (reading $s.c.obj failed; nothing checked)"; continue }
+            $undef | Where-Object { $_ -match '^(ap_|rb_module$)' } | Sort-Object -Unique | ForEach-Object { "httpd symbol in ${s}.c: $_" }
+        }
+        # Per-vhost apps, finding 4b: the app process's own files are plain C
+        # with APR: no Ruby and no httpd, by header, name or symbol. wire_sock.c
+        # has no APR either (it builds into the test client too).
+        $hostFiles = [ordered]@{ host_main = 'modrb_host_stop'; host_conn = 'modrb_wire_order_step'; host_proc = 'modrb_host_stop'
+                                 host_view = 'modrb_wire_log_enc'; host_input = 'host_input_read'; wire_sock = 'host_sock_read' }
+        foreach ($s in $hostFiles.Keys) {
+            "== $s (app process)"
+            $inc = @(cl @f /showIncludes /Zs "$Root\src\$s.c" 2>&1 | Select-String 'including file:\s*(.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            # An empty result must not pass: the file must reach its own header.
+            if (-not ($inc -match '\\(host|wire_sock)\.h$')) { "host header: (reading $s.c's includes failed; nothing checked)" }
+            foreach ($d in $httpdInc) {
+                $inc | Where-Object { $_ -match "^$d\\" -and ($s -eq 'wire_sock' -or (Split-Path $_ -Leaf) -notmatch '^(apr|apu)') } |
+                    ForEach-Object { "host header in ${s}.c: $_" }
+            }
+            $inc | Where-Object { $_ -match '\\ruby|\\rb_internal\.h$' } | ForEach-Object { "host header in ${s}.c: $_" }
+            cl @f /P "/Fi$tmp\$s.i" "$Root\src\$s.c" 2>&1 | Out-Null
+            if (-not (Test-Path "$tmp\$s.i") -or -not (Select-String -Path "$tmp\$s.i" -Pattern $hostFiles[$s] -Quiet)) {
+                "host name: (preprocessing $s.c failed; nothing checked)"
+            } else {
+                $re = 'rb_\w+|RUBY_\w+|ruby_\w+|VALUE|Qnil|Qtrue|Qfalse|RSTRING_\w+|RB_\w+|ap_\w+|AP_\w+|APLOG_\w+|HTTP_\w+|MAX_STRING_LEN|server_rec|request_rec|conn_rec'
+                if ($s -eq 'wire_sock') { $re += '|apr_\w+|APR_\w+' }
+                (Get-Content "$tmp\$s.i" -Raw) -replace '"(?:[^"\\]|\\.)*"', '""' | Select-String -CaseSensitive -AllMatches "\b($re)\b" |
+                    ForEach-Object { $_.Matches.Value } | Sort-Object -Unique | ForEach-Object { "host name in ${s}.c: $_" }
+            }
+            $obj = "$Root\build\CMakeFiles\modrb_host.dir\src\$s.c.obj"
+            $undef = @(if (Test-Path $obj) { dumpbin /nologo /symbols $obj | Select-String 'UNDEF\s.*External\s+\|\s+(?:__imp_)?(\w+)' |
+                    ForEach-Object { $_.Matches[0].Groups[1].Value } })
+            if (-not $undef) { "host symbol: (reading $s.c.obj failed; nothing checked)"; continue }
+            $undef | Where-Object { $_ -match '^(ap_|rb_|ruby_)' -or ($s -eq 'wire_sock' -and $_ -match '^(apr|apu)_') } | Sort-Object -Unique |
+                ForEach-Object { "host symbol in ${s}.c: $_" }
+        }
+        # modrb_watch: nothing of Ruby, httpd or APR, and only Windows' and the C
+        # runtime's DLLs. On Linux its own script reads it.
+        '== modrb_watch.exe'
+        foreach ($s in 'watch', 'watch_out', 'watch_win') {
+            $inc = @(cl /nologo /showIncludes /Zs "$Root\src\$s.c" 2>&1 | Select-String 'including file:\s*(.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            if (-not ($inc -match '\\src\\watch_os\.h$')) { "watch header: (reading $s.c's includes failed; nothing checked)" }
+            $inc | Where-Object { $_ -match 'ruby|httpd|\\ap[ru]?_|\\apr|\\(modrb_core|host|mod_rb|rb_internal)\.h$' } | ForEach-Object { "watch header in ${s}.c: $_" }
+        }
+        $dlls = @(dumpbin /nologo /dependents "$Root\build\modrb_watch.exe" | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+        if (-not ($dlls -match '^KERNEL32')) { 'watch library: (reading modrb_watch.exe failed; nothing checked)' }
+        $dlls | Where-Object { $_ -notmatch '^(KERNEL32|WS2_32|VCRUNTIME\d+|api-ms-win-crt-[a-z]+-l\d-\d-\d)\.dll$' } | ForEach-Object { "watch library: $_" }
+        if (-not $NoWsl) {
+            '== modrb_watch'
+            $b = @(wsl.exe -d archlinux -- bash "$WslRoot/test/watch/linux-watch.sh" --boundary)
+            $b
+            if (-not ($b -match '^PASS boundary: modrb_watch')) { 'watch: (its boundary check did not pass)' }
+        }
+        # The supervisor's Linux part (its Windows one is in the list above).
+        if (-not $NoWsl) {
+            '== app_sup'
+            $b = @(wsl.exe -d archlinux -- bash "$WslRoot/test/supervisor/linux-supervisor.sh" --boundary)
+            $b
+            if (-not ($b -match '^PASS boundary: app_sup')) { 'supervisor: (its boundary check did not pass)' }
+        }
+        '== modrb_host.exe'
+        $dlls = @(dumpbin /nologo /dependents "$Root\build\modrb_host.exe" | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+        if (-not ($dlls -match '^libapr')) { 'host symbol: (reading modrb_host.exe failed; nothing checked)' }
+        $dlls | Where-Object { $_ -match '^libhttpd' } | ForEach-Object { "host symbol: modrb_host.exe needs $_" }
     }
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-    $found = @($o | Where-Object { $_ -match '^(ruby header|ruby name|rb_internal\.h included)' })
+    $found = @($o | Where-Object { $_ -match '^(ruby header|ruby name|rb_internal\.h included|httpd symbol|httpd header|httpd name|wire name|host header|host name|host symbol|watch|supervisor)' })
     if ($found) { @{ status = 'FAIL'; detail = "$($found.Count) findings: $(($found | Select-Object -First 3) -join '; ')" } }
-    else { @{ status = 'PASS'; detail = 'no Ruby header or name in mod_rb, req_queue, app_abort, output; rb_internal.h only in rb_vm.c, rb_rack.c' } }
+    else { @{ status = 'PASS'; detail = 'no Ruby header or name in mod_rb, req_queue, app_abort, output, req_view, host_httpd, app_proc, app_conn, app_sup (Windows and Linux); rb_internal.h only in rb_vm.c, rb_rack.c; no httpd header, name or symbol (rb_module included) in rb_vm.c, rb_rack.c, req_queue.c; wire.c plain C (no Ruby, httpd or APR name); no Ruby or httpd header, name or symbol in host_main, host_conn, host_proc, host_view, host_input, wire_sock (wire_sock no APR either); modrb_host.exe does not need libhttpd; modrb_watch no Ruby, httpd or APR, system and C runtime libraries only' } }
 }
 
 $Steps['exports'] = {
@@ -371,6 +591,119 @@ $Steps['config'] = {
     else { @{ status = 'PASS'; detail = "$($cases.Count) RubyEnv/RubyPassEnv configs under httpd -t: 6 refused and 1 passed; a started instance logged a count; none printed the value" } }
 }
 $script:cfgBad = @()
+
+# Per-vhost apps, findings 5a, 5b and 6: which value a RubyPassEnv line gets and
+# when it is refused (test/config/pass_env.rb), a RubyApp in a <VirtualHost>
+# (test/config/vhost_app.rb), and the program and environment for its process
+# (test/config/app_process.rb), through the test build, mod_rb_test.so: the
+# Windows build (made by the build step) and the Linux one
+# (test/config/linux-config.sh).
+function Invoke-ConfigTest([string]$Step, [string]$Test) {
+    $so = "$Root\build\mod_rb.so"; $lib = "$Root\build\mod_rb_test.so"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'linux' }
+    $win = @($DotEnv | ForEach-Object { '--dotenv'; $_ }); $lin = @($DotEnvLinux | ForEach-Object { '--dotenv'; $_ })
+    $o = Invoke-Logged $Step {
+        '== windows'
+        if ((Test-Path $so) -and (Test-Path $lib)) { ruby "$Root\test\config\$Test.rb" $FxHttpd $so $lib @win; "exit $LASTEXITCODE" }
+        else { "no $so or $lib" }
+        if (-not $NoWsl) {
+            '== linux'
+            wsl.exe -d archlinux -- bash "$WslRoot/test/config/linux-config.sh" $Test @lin
+            "exit $LASTEXITCODE"
+        }
+    }
+    $r = Get-HostResult $o $names
+    $skip = @($o | Where-Object { $_ -match '^SKIP ' })
+    if ($skip) { $r.detail += "; skipped: $($skip -join '; ')" }
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+$Steps['passenv'] = { Invoke-ConfigTest 'passenv' 'pass_env' }
+$Steps['vhostapp'] = { Invoke-ConfigTest 'vhostapp' 'vhost_app' }
+$Steps['appprocess'] = { Invoke-ConfigTest 'appprocess' 'app_process' }
+
+# Per-vhost apps, finding 6: httpd's parent and the processes of its vhosts'
+# apps: on Windows (test/supervisor/windows.rb; a real service: service.ps1, by
+# hand, elevated), and on Linux under event and prefork (test/supervisor/rows.rb).
+$Steps['supervisor'] = {
+    $so = "$Root\build\mod_rb.so"; $lib = "$Root\build\mod_rb_test.so"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'event', 'prefork' }
+    $o = Invoke-Logged 'supervisor' {
+        '== windows'
+        if ((Test-Path $so) -and (Test-Path $lib)) { ruby "$Root\test\supervisor\windows.rb" $FxHttpd $so $lib; "exit $LASTEXITCODE" }
+        else { "no $so or $lib" }
+        if (-not $NoWsl) { wsl.exe -d archlinux -- bash "$WslRoot/test/supervisor/linux-supervisor.sh" }
+    }
+    $r = Get-HostResult $o $names
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+
+# Per-vhost apps, finding 7: requests to those apps (test/handoff/rows.rb).
+$Steps['handoff'] = {
+    $so = "$Root\build\mod_rb.so"; $lib = "$Root\build\mod_rb_test.so"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'event', 'prefork' }
+    $o = Invoke-Logged 'handoff' {
+        '== windows'
+        if ((Test-Path $so) -and (Test-Path $lib)) { ruby "$Root\test\handoff\rows.rb" $FxHttpd $so $lib; "exit $LASTEXITCODE" }
+        else { "no $so or $lib" }
+        if (-not $NoWsl) { wsl.exe -d archlinux -- bash "$WslRoot/test/supervisor/linux-supervisor.sh" --rows handoff }
+    }
+    $r = Get-HostResult $o $names
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+
+# Per-vhost apps, finding 8: the log lines of those apps (test/applog/rows.rb).
+$Steps['applog'] = {
+    $so = "$Root\build\mod_rb.so"; $lib = "$Root\build\mod_rb_test.so"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'event', 'prefork' }
+    $o = Invoke-Logged 'applog' {
+        '== windows'
+        if ((Test-Path $so) -and (Test-Path $lib)) { ruby "$Root\test\applog\rows.rb" $FxHttpd $so $lib; "exit $LASTEXITCODE" }
+        else { "no $so or $lib" }
+        if (-not $NoWsl) { wsl.exe -d archlinux -- bash "$WslRoot/test/supervisor/linux-supervisor.sh" --rows applog }
+    }
+    $r = Get-HostResult $o $names
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+
+# Findings 56 and 58: how a child ends when the main config's app ends its VM or
+# httpd stops, and what it still does for others then (test/abort/rows.rb).
+$Steps['abort'] = {
+    $so = "$Root\build\mod_rb.so"; $lib = "$Root\build\mod_rb_test.so"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'event', 'prefork', 'worker' }
+    $o = Invoke-Logged 'abort' {
+        '== windows'
+        if ((Test-Path $so) -and (Test-Path $lib)) { ruby "$Root\test\abort\rows.rb" $FxHttpd $so $lib; "exit $LASTEXITCODE" }
+        else { "no $so or $lib" }
+        if (-not $NoWsl) { wsl.exe -d archlinux -- bash "$WslRoot/test/supervisor/linux-supervisor.sh" --rows abort }
+    }
+    $r = Get-HostResult $o $names
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+
+# Per-vhost apps, finding 9: every row of the Rails test app, heavy ones too,
+# against it as a virtual host's app (test/vhost/rows.rb). A row that says INFO
+# is a FAIL there, unless the script lists it with the reason.
+$Steps['rows-vhost'] = {
+    $so = "$Root\build\mod_rb.so"; $lib = "$Root\build\mod_rb_test.so"
+    $names = @('windows'); if (-not $NoWsl) { $names += 'event', 'prefork' }
+    $o = Invoke-Logged 'rows-vhost' {
+        '== windows'
+        if ((Test-Path $so) -and (Test-Path $lib)) { ruby "$Root\test\vhost\rows.rb" $FxHttpd $so $lib; "exit $LASTEXITCODE" }
+        else { "no $so or $lib" }
+        if (-not $NoWsl) { wsl.exe -d archlinux -- bash "$WslRoot/test/supervisor/linux-supervisor.sh" --rows vhost }
+    }
+    $r = Get-HostResult $o $names
+    $not = @($o | Where-Object { $_ -match '^NOT HERE ' }).Count
+    if ($not) { $r.detail += "; $not rows can't apply (the log has the reasons)" }
+    if ($NoWsl) { $r.detail += '; linux skipped (-NoWsl)' }
+    @{ status = $(if ($r.ok) { 'PASS' } else { 'FAIL' }); detail = $r.detail }
+}
+
 # A file httpd still holds open (its error log).
 function Read-Shared([string]$Path) {
     $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
@@ -530,7 +863,7 @@ if (-not $NoWsl -and 'linux-root' -notin $Skip -and $Results['preflight'].status
     Save-Results
     Write-Host ''
     Write-Host 'The root-parent run (event and prefork, about 5 minutes). In a WSL terminal:'
-    Write-Host "  sudo bash $WslRoot/test/rails/check/linux-root.sh --out $wf"
+    Write-Host "  sudo bash $WslRoot/test/rails/check/linux-root.sh --out $wf$(($DotEnvLinux | ForEach-Object { " --dotenv $_" }) -join '')"
     Write-Host 'then:'
     Write-Host "  pwsh -File $Root\test\release-check.ps1 -RootResult $rf"
 }

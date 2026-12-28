@@ -35,7 +35,9 @@ cmake --build build
 - `HTTPD_ROOT` is httpd's install prefix.
 - Builds inside the source folder are refused; use a separate build folder.
 - The output is `build\mod_rb.so` (no `lib` prefix, and `.so` as for every
-  httpd module).
+  httpd module) and the programs for
+  [an app in a virtual host](directives.md#an-app-in-a-virtual-host),
+  `build\modrb_host.exe` and `build\modrb_watch.exe`.
 
 Checks:
 
@@ -49,10 +51,12 @@ Subversion revision.
 
 ## Install
 
-`cmake --install` copies `mod_rb.so` into `HTTPD_ROOT\modules`
-(`CMAKE_INSTALL_PREFIX` is not used). A running httpd keeps the module
-loaded, so stop every httpd service that loads it first, and start them again
-afterwards. From an elevated developer PowerShell (cmake on PATH):
+`cmake --install` copies `mod_rb.so`, `modrb_host.exe` and `modrb_watch.exe`
+into `HTTPD_ROOT\modules` (`CMAKE_INSTALL_PREFIX` is not used). Keep the three
+together, from the same build: mod_rb looks for the two programs beside itself. A
+running httpd keeps the module loaded, and an app in a virtual host its programs,
+so stop every httpd service that loads it first, and start them again afterwards.
+From an elevated developer PowerShell (cmake on PATH):
 
 ```powershell
 Stop-Service httpd
@@ -63,11 +67,13 @@ try {
     Start-Service httpd
     Get-Service httpd
 }
-(Get-FileHash build\mod_rb.so).Hash -eq (Get-FileHash C:\opt\httpd\2.4\modules\mod_rb.so).Hash
+foreach ($f in 'mod_rb.so', 'modrb_host.exe', 'modrb_watch.exe') {
+    (Get-FileHash build\$f).Hash -eq (Get-FileHash C:\opt\httpd\2.4\modules\$f).Hash
+}
 ```
 
-The last line must print `True`. Use your own service names; check each
-service's config with `httpd.exe -t -f <its config>` before starting it.
+The last lines must print `True` three times. Use your own service names; check
+each service's config with `httpd.exe -t -f <its config>` before starting it.
 
 ## Load it
 
@@ -89,6 +95,7 @@ RubyAppDir "C:/srv/myapp"
 - **httpd needs `SystemRoot`** in its environment. A service has it; a
   console started with a stripped environment fails with AH00141.
 - **The directives** are described in [directives.md](directives.md).
+- **Several apps:** [virtual-hosts.md](virtual-hosts.md) has a complete example.
 
 ## First run
 

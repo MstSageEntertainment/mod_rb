@@ -9,8 +9,17 @@ The paths here are an example layout; see
 
 ## 1. One httpd instance per app, behind a front
 
-Run each app in its own httpd instance, listening on a loopback address, with
-a front httpd that terminates TLS and proxies to it:
+There are two ways to run several apps:
+
+- **An httpd instance for each,** as described here. Each app has its own account,
+  and can be restarted and upgraded alone. Choose it for apps that don't trust each
+  other.
+- **Virtual hosts with an app each, in one httpd:** less to set up, one service and
+  one account. Each app still has its own process, so one that ends doesn't take
+  the others along. The example: [virtual-hosts.md](virtual-hosts.md).
+
+For the first, each instance listens on a loopback address, with a front httpd
+that terminates TLS and proxies to it:
 
 ```apache
 # Front (the public httpd)
@@ -33,7 +42,7 @@ RubyAppDir /srv/myapp
 </Location>
 ```
 
-Why a separate instance:
+Why a separate instance, and not the main config of a shared httpd:
 
 - **An app restart stays inside the instance.** With `RubyAppAbort restart`
   (the default), an app that ends the Ruby VM gets a new child process. In a
@@ -45,9 +54,8 @@ Why a separate instance:
   - the app's requests get 503 while it drains.
 
   An instance that holds only the app avoids all of this.
-- **Its own settings:** one app per instance is how mod_rb is built (one Ruby
-  VM per child, server-level `RubyApp`). The app also gets its own service
-  account, environment and limits.
+- **Its own settings:** the app gets its own service account, environment and
+  limits.
 
 **`MaxRanges none` on every proxied Location.** The front's byterange filter
 ignores a response's `Accept-Ranges` and would turn the app's small 200 into
@@ -98,6 +106,14 @@ sc.exe config myapp start= delayed-auto
   instance. Instances that share a ServerRoot would otherwise share it, and
   a counter directory owned by another account, or a junction or link, is
   refused at start.
+- **How long a stop takes:** httpd gives its child process up to 30 seconds for
+  the requests it has. With [apps in virtual hosts](directives.md#how-the-process-runs)
+  it then waits up to 21 seconds more, for all of them together. Usually a stop
+  takes a few seconds, and 10 to 15 if an app doesn't end when asked. httpd tells
+  the service manager to expect 30 seconds. If both limits are used up, 51 seconds
+  in all, a tool may report that the service didn't stop in time; the stop goes on
+  all the same. When Windows shuts down, it waits only `WaitToKillServiceTimeout`
+  (by default 5 seconds) and then ends what is left.
 - **Never run a service's config from an administrator's console.** An
   elevated `httpd -f <the service's config>` takes over the abort counter's
   directory or file: the service then starts its count again, or refuses to
@@ -167,8 +183,21 @@ sc.exe config myapp start= delayed-auto
 - **Never `RubyEnv X "${SECRET}"`:** httpd keeps the expanded line, and
   mod_info's `/server-info?config` shows it.
 - **Protect the `.env` file:** readable by the service account, owned by
-  administrators. `RubyPassEnv` lines must come after the line that supplies
-  their source.
+  administrators. On Linux, with httpd started by root, make it readable by root
+  only (mode 0600): httpd's parent reads it, so the app gets its values but can't
+  read the file.
+- **Apps in one httpd must trust each other.** Virtual hosts with an
+  [app of their own](directives.md#an-app-in-a-virtual-host) run as the same
+  account, so one app can end another, connect to it or read its files. On
+  Windows an app that means to can also leave a process behind when it is stopped:
+  one that it had started by another process, through WMI for example, isn't
+  mod_rb's to end. Apps that don't trust each other need an httpd instance and an
+  account each.
+- **Define each source once in the whole config:** if a name is defined more
+  than once, also inside a `<VirtualHost>`, every `RubyPassEnv` line of the
+  main config gets the last value ([directives](directives.md#rubypassenv)).
+  Virtual hosts with an app of their own have
+  [stricter rules](directives.md#sources-and-virtual-hosts).
 - **What mod_rb logs:** config file:line and a count of the variables set,
   never names or values (a name mistyped as `${...}` would carry a value).
   The one exception is the Gemfile path in the config.ru startup notice.
@@ -186,6 +215,9 @@ sc.exe config myapp start= delayed-auto
   go to the instance's error log as `mod_rb stdout:` / `mod_rb stderr:`
   lines (`RubyStdout`, `RubyStderr`, `RubyOutputLevel`). A Rails app that
   logs to STDOUT in production is therefore logged.
+- **An app of its own in a virtual host** logs to that virtual host's `ErrorLog`,
+  its output and everything about its processes: see
+  [directives.md](directives.md#its-log-lines).
 - **Rails' own log file:** to keep it separate, point Rails' logger at a file
   in `log/` instead.
 - **Log rotation:** the error log's is httpd's (e.g. a piped logger). A
@@ -226,18 +258,29 @@ RubyEnv SSL_CERT_FILE "C:/opt/ssl/ca-bundle.crt"
   Size `RubyThreads` and `Timeout` for that, and send big files as files
   (`send_file`, `X-Sendfile`): those free the worker at once.
 - **`RubyThreads`:** size it for the app's IO waits. Ruby's VM lock runs one
-  thread at a time, and on Windows the single child is the whole instance.
+  thread at a time, and on Windows the single child is the whole instance. An app
+  in a virtual host has one process on Linux too, so there `RubyThreads` isn't
+  multiplied by httpd's children.
 
 ## 9. App aborts and crashes
 
 - **`RubyAppAbort restart`** (the default) gets a new child process when the
   app ends the Ruby VM.
+- **An `at_exit` or a request that never ends** can't hold that up, or a stop or
+  restart of httpd: after 30 seconds the child ends without waiting for Ruby. The
+  error log has a line with `Ruby has not stopped`: look for what hangs in the app
+  ([directives](directives.md#rubyappabort)).
 - **A crash** (segfault, `abort`) gets a new child too, and counts the same
   way.
 - **Past 5 in 600 seconds the app is failed:** its locations answer 503 until
   an administrator restarts httpd. The error log says so in one line.
 
 So a crash loop doesn't restart the app forever: watch for that line.
+
+**An app in a virtual host** is started again in its own process, with growing
+delays, and is failed after its sixth end in 600 seconds. Any end counts, also a
+load that fails. The line is in that virtual host's error log, at level `crit`
+([directives](directives.md#how-the-process-runs)).
 
 ## 10. WebSockets and Action Cable
 
@@ -266,7 +309,8 @@ Allow for the expected number of open WebSockets plus normal traffic.
 
 1. Build the new module.
 2. Stop every instance that loads it, install, and run `httpd -t` on each
-   config.
+   config. `modrb_host` and `modrb_watch` are replaced with the module: an app from
+   another build isn't run.
 3. Start them again.
 4. Check the version line in each error log:
 

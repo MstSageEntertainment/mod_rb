@@ -9,7 +9,7 @@
 #   ruby check/rows.rb BASE [--server mod_rb|puma] [--heavy] [--only REGEX]
 #                           [--timeout SECS] [--idle SECS] [--fixtures DIR]
 #                           [--error-log FILE [--output errorlog|inherit]
-#                            [--output-abort]]
+#                            [--main-log FILE] [--output-abort]]
 #
 # BASE is the app's root URL including its mount, e.g. http://127.0.0.1:8095/rbtest.
 # --server picks the expectations: mod_rb's (default) or puma's (the reference
@@ -54,6 +54,8 @@ OptionParser.new do |o|
   # --output is the config's RubyStdout/RubyStderr; --output-abort adds the
   # row that ends the VM (RubyAppAbort restart: the child is replaced).
   o.on("--error-log FILE") { |v| opts[:error_log] = v }
+  # Where the parent's startup line is, if not there (a virtual host's app).
+  o.on("--main-log FILE") { |v| opts[:main_log] = v }
   o.on("--output MODE") { |v| opts[:output] = v }
   o.on("--output-abort") { opts[:output_abort] = true }
 end.parse!
@@ -65,6 +67,7 @@ MEM = opts[:input_memory]
 SPOOL = opts[:spool]
 NOROOT = opts[:noroot] && URI(opts[:noroot].chomp("/"))
 ERRLOG = opts[:error_log]
+MAINLOG = opts[:main_log] || ERRLOG
 OUTPUT = opts.fetch(:output, "errorlog")
 # The app's tmp/fixtures: --fixtures, else this checkout's (rows that use it
 # are skipped when that doesn't exist). A given directory must exist.
@@ -333,7 +336,7 @@ row "version: ModRb::VERSION, REVISION and the startup line", get: "/version", s
   next "REVISION #{j['revision'].inspect}" unless j["revision"].to_s.match?(/\A(\d+(:\d+)?[MSP]*|unknown)\z/)
   next true unless ERRLOG
   line = "mod_rb #{j['version']} (#{j['revision'] == 'unknown' ? 'revision unknown' : "r#{j['revision']}"})"
-  File.binread(ERRLOG).include?(line) || "log lacks #{line.inspect}"
+  File.binread(MAINLOG).include?(line) || "log lacks #{line.inspect}"
 }
 row "redirect to a path", get: "/redirect/path", status: 302,
     check: ->(r) { (r[:headers]["location"]&.first.to_s.end_with?("#{prefix}/env")) || "location #{r[:headers]['location'].inspect}" }

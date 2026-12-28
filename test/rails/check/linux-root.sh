@@ -6,13 +6,17 @@
 # and children as modrb-test, under event and prefork. Run from a WSL terminal:
 #
 #   sudo bash test/rails/check/linux-root.sh [--setup] [--out FILE]
+#     [--dotenv SO]...
 #
 # Default (the account and /opt Ruby already exist): as the invoking user
 # (SUDO_USER, no root) build mod_rb against /opt/ruby/4.0.9, copy test/rails
 # to /srv/modrb-test/rails and install its bundle; then, as root, the child's
 # permissions, and for each MPM: ownership and every row (D), the abort
 # counter in the parent's shared memory and no exit counted as a crash (E),
-# the signal table (F); then a RubyTempDir the child can't write (G).
+# the signal table (F); then a RubyTempDir the child can't write (G), and a
+# virtual host's app, its watcher and its socket (H, test/supervisor/root.rb).
+# --dotenv SO, more than once if need be: a mod_dotenv for H's root-only .env;
+# without one that tells Define where its line stands, that row says SKIP.
 # --setup first creates the modrb-test user and group and installs the staged
 # Ruby (~/stage/ruby-opt, built with --prefix=/opt/ruby/4.0.9: the vault's
 # "mod_rb building", Linux install steps).
@@ -23,12 +27,13 @@
 # goes to --out (default /srv/modrb-test/linux-root.txt). Exits 1 on any FAIL.
 set -u
 [ "$(id -u)" = 0 ] || { echo "run it with sudo"; exit 1; }
-SETUP=0 OUTF=/srv/modrb-test/linux-root.txt
+SETUP=0 OUTF=/srv/modrb-test/linux-root.txt DOTENV=()
 while [ $# -gt 0 ]; do
   case $1 in
     --setup) SETUP=1; shift ;;
     --out) OUTF=$2; shift 2 ;;
-    *) echo "usage: $0 [--setup] [--out FILE]" >&2; exit 2 ;;
+    --dotenv) DOTENV+=(--dotenv "$2"); shift 2 ;;
+    *) echo "usage: $0 [--setup] [--out FILE] [--dotenv SO]..." >&2; exit 2 ;;
   esac
 done
 ME=${SUDO_USER:-}
@@ -283,6 +288,31 @@ grep -aE 'rb:(error|crit)' "$LOG" | sed -E 's/^\[[^]]*\] //' | cut -c1-200 | hea
 [ "$startup" -ge 1 ] && [ "$post" = 500 ] && [ "$get" = 200 ] && v=PASS || v=FAIL
 verdict $v "bad RubyTempDir: startup error lines $startup, 300 KB upload $post, GET /rbtest/ $get"
 stop
+
+# --- H. a virtual host's app --------------------------------------------------
+# The module and its programs where the account can reach them, root's, as an
+# install has them; the tests too.
+step "H. a virtual host's app: accounts, socket, a root-only .env"
+P=$T/programs
+rm -rf "$P" "$T/suptest"
+install -d -o root -g root -m 0755 "$P" "$T/suptest"
+install -o root -g root -m 0755 "$BUILD"/{mod_rb.so,mod_rb_test.so,modrb_host,modrb_watch,modrb_watch_test,modrb_host_test} "$P/"
+for d in config supervisor watch; do
+  install -d -m 0755 "$T/suptest/$d"
+  install -m 0644 "$SRC/test/$d"/*.rb "$T/suptest/$d/"
+done
+for mpm in event prefork; do
+  $RUBY "$T/suptest/supervisor/root.rb" modrb-test "$H" "$P/mod_rb.so" "$P/mod_rb_test.so" --mpm $mpm "${DOTENV[@]}" >"$T/app-$mpm.txt" 2>&1
+  rc=$?
+  while IFS= read -r l; do
+    case $l in
+      "PASS "*) verdict PASS "$mpm app: ${l#PASS }" ;;
+      "FAIL "*) verdict FAIL "$mpm app: ${l#FAIL }" ;;
+      *) say "  $l" ;;
+    esac
+  done <"$T/app-$mpm.txt"
+  [ $rc = 0 ] || grep -q "^FAIL " "$T/app-$mpm.txt" || verdict FAIL "$mpm app: root.rb ended with $rc"
+done
 
 step "done"
 say "httpd processes left: $(pgrep -f mod_rb-railstest-linux | wc -l)"

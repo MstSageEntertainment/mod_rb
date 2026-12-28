@@ -44,7 +44,8 @@
  */
 
 #include "mod_rb.h"
-#include "http_main.h"  /* ap_pglobal */
+#include "http_main.h" /* ap_pglobal */
+#include "http_connection.h"
 #include "mpm_common.h" /* AP_SIG_GRACEFUL, ap_run_child_stopping */
 #include "scoreboard.h"
 #include "apr_file_io.h"
@@ -60,11 +61,28 @@
 #include <sddl.h>   /* ConvertSidToStringSidA */
 #include <signal.h> /* signal: the crash guard */
 #else
-#include <signal.h> /* kill */
-#include <unistd.h> /* getpid */
+#include <pthread.h> /* pthread_sigmask */
+#include <signal.h>  /* kill */
+#include <unistd.h>  /* getpid */
 #endif
 
 APLOG_USE_MODULE(rb);
+
+/* The new child for the app's restart is asked for once: by the VM thread when
+ * the VM has stopped, or by the thread of modrb_abort_begun when it hasn't in
+ * time (finding 56). */
+static volatile apr_uint32_t modrb_recycled = 0;
+static apr_pool_t *modrb_pchild = NULL;
+
+static void modrb_recycle(server_rec *s, apr_pool_t *pchild, int stuck);
+
+/* Is httpd stopping or restarting; in a child: is the MPM ending it? */
+static int modrb_httpd_stopping(void) {
+    int state = 0;
+
+    return ap_mpm_query(AP_MPMQ_MPM_STATE, &state) == APR_SUCCESS &&
+           state == AP_MPMQ_STOPPING;
+}
 
 #ifndef _WIN32
 /* ------------------------------------------------------------------ Unix */
@@ -230,6 +248,7 @@ static apr_status_t modrb_abort_clean(void *data) {
 }
 
 int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
+    modrb_pchild = pchild;
     modrb_my_gen = modrb_generation();
 
     /* The parent claims this child's entry right after fork; wait for it
@@ -287,7 +306,8 @@ static int modrb_abort_add(void) {
     return count;
 }
 
-int modrb_abort_record(server_rec *s, int *n) {
+int modrb_abort_record(modrb_srv_t *srv, int *n) {
+    server_rec *s = modrb_server(srv);
     *n = 0;
 
     /* An old generation's child, still draining after an admin restart,
@@ -307,7 +327,8 @@ int modrb_abort_record(server_rec *s, int *n) {
  * its clean mark crashed (a signal, abort(), exit!): counted like an app
  * abort, as Windows does since r58, and past MODRB_ABORT_MAX new children
  * don't load the app. Older generations aren't judged (their entries went
- * at the restart).
+ * at the restart), and neither is one that ends while httpd stops or restarts:
+ * httpd kills those that take too long.
  */
 void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
                               int slot, mpm_child_status state) {
@@ -347,7 +368,8 @@ void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
         return;
     }
 
-    if ((apr_uint32_t)gen == cur && !apr_atomic_read32(&e->clean)) {
+    if ((apr_uint32_t)gen == cur && !apr_atomic_read32(&e->clean) &&
+        !modrb_httpd_stopping()) {
         int n = modrb_abort_add();
 
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
@@ -370,10 +392,107 @@ void modrb_abort_child_status(server_rec *s, pid_t pid, ap_generation_t gen,
                  (int)pid, (int)gen, modrb_ents_in_use());
 }
 
-/* Busy worker slots of this process (not idle, dead or starting). */
+/*
+ * This process's connections with clients that aren't idle ones, waiting for
+ * the next request (finding 58). An async MPM writes a long answer without a
+ * worker, so the worker slots don't show it, and event renews the counts in its
+ * scoreboard only when a queue's timeout is over, up to Timeout late (event.c
+ * 2039-2083). So they are counted here: each from pre_connection until its pool
+ * goes, but not while the MPM has it suspended as kept alive. In doubt it is a
+ * busy one: the child then waits for it, bounded, rather than cut it.
+ */
+static volatile apr_uint32_t modrb_conns_busy = 0;
+
+typedef struct {
+    int idle; /* taken off the count; one thread at a time has a connection */
+} modrb_conn_t;
+
+static apr_status_t modrb_conn_gone(void *data) {
+    modrb_conn_t *mc = data;
+
+    if (!mc->idle) {
+        apr_atomic_dec32(&modrb_conns_busy);
+    }
+
+    return APR_SUCCESS;
+}
+
+static int modrb_conn_new(conn_rec *c, void *csd) {
+    modrb_conn_t *mc;
+
+    (void)csd;
+
+    /* Not a client's: an HTTP/2 stream's (its master is counted), or a
+     * proxy's to a backend, which stays open for later requests. */
+    if (c->master != NULL || c->sbh == NULL) {
+        return DECLINED;
+    }
+#if AP_MODULE_MAGIC_AT_LEAST(20120211, 116)
+    if (c->outgoing) {
+        return DECLINED;
+    }
+#endif
+    if (ap_get_module_config(c->conn_config, &rb_module) != NULL) {
+        return DECLINED; /* counted already */
+    }
+
+    mc = apr_pcalloc(c->pool, sizeof(*mc));
+    ap_set_module_config(c->conn_config, &rb_module, mc);
+    apr_atomic_inc32(&modrb_conns_busy);
+    /* Runs however the connection ends, also if another module refuses it. */
+    apr_pool_cleanup_register(c->pool, mc, modrb_conn_gone,
+                              apr_pool_cleanup_null);
+
+    return OK;
+}
+
+#if AP_MODULE_MAGIC_AT_LEAST(20120211, 33)
+static void modrb_conn_suspend(conn_rec *c, request_rec *r) {
+    modrb_conn_t *mc = ap_get_module_config(c->conn_config, &rb_module);
+
+    (void)r;
+
+    if (mc != NULL && !mc->idle && c->cs != NULL &&
+        c->cs->state == CONN_STATE_CHECK_REQUEST_LINE_READABLE) {
+        mc->idle = 1;
+        apr_atomic_dec32(&modrb_conns_busy);
+    }
+}
+
+static void modrb_conn_resume(conn_rec *c, request_rec *r) {
+    modrb_conn_t *mc = ap_get_module_config(c->conn_config, &rb_module);
+
+    (void)r;
+
+    if (mc != NULL && mc->idle) {
+        mc->idle = 0;
+        apr_atomic_inc32(&modrb_conns_busy);
+    }
+}
+#endif
+
+void modrb_abort_hooks(void) {
+    ap_hook_pre_connection(modrb_conn_new, NULL, NULL, APR_HOOK_FIRST);
+#if AP_MODULE_MAGIC_AT_LEAST(20120211, 33)
+    ap_hook_suspend_connection(modrb_conn_suspend, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_resume_connection(modrb_conn_resume, NULL, NULL, APR_HOOK_MIDDLE);
+#endif
+    ap_hook_child_status(modrb_abort_child_status, NULL, NULL, APR_HOOK_MIDDLE);
+}
+
+/* What this process still does for clients: an async MPM's connections, or else
+ * its worker slots that aren't idle, dead or starting. */
 static int modrb_child_busy(int slot, int threads) {
+    int async = 0;
     int busy = 0;
     int i;
+
+    if (ap_mpm_query(AP_MPMQ_IS_ASYNC, &async) == APR_SUCCESS && async) {
+        return (int)apr_atomic_read32(&modrb_conns_busy);
+    }
+    if (slot < 0) {
+        return 0;
+    }
 
     for (i = 0; i < threads; i++) {
         worker_score *ws = ap_get_scoreboard_worker_from_indexes(slot, i);
@@ -403,7 +522,8 @@ static int modrb_child_busy(int slot, int threads) {
  * Never APEXIT_CHILDSICK. Lost: pchild cleanups of other modules (e.g.
  * BufferedLogs entries); per-app instances avoid all of this.
  */
-static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild) {
+static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild,
+                                   int stuck) {
     apr_proc_t me;
     int slot;
     int threads = 0;
@@ -415,11 +535,9 @@ static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild) {
     slot = ap_find_child_by_pid(&me);
     ap_mpm_query(AP_MPMQ_HARD_LIMIT_THREADS, &threads);
 
-    if (slot >= 0 && threads > 0) {
-        while ((busy = modrb_child_busy(slot, threads)) > 0 &&
-               apr_time_now() < until) {
-            apr_sleep(apr_time_from_msec(100));
-        }
+    while ((busy = modrb_child_busy(slot, threads)) > 0 &&
+           apr_time_now() < until) {
+        apr_sleep(apr_time_from_msec(100));
     }
 
     if (busy > 0) {
@@ -441,10 +559,13 @@ static void modrb_recycle_threaded(server_rec *s, apr_pool_t *pchild) {
      * child clean (item 9): its abort is already counted. */
     modrb_output_drain();
     modrb_mark_clean();
+    if (stuck) {
+        _exit(0); /* exit's handlers would run beside Ruby */
+    }
     exit(0);
 }
 
-void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
+static void modrb_recycle(server_rec *s, apr_pool_t *pchild, int stuck) {
     if (strcmp(ap_show_mpm(), "prefork") == 0) {
         /* prefork's own per-child graceful exit: its AP_SIG_GRACEFUL handler
          * (stop_listening, prefork.c:772, :365-372) ends the loop after the
@@ -459,7 +580,7 @@ void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
         return;
     }
 
-    modrb_recycle_threaded(s, pchild);
+    modrb_recycle_threaded(s, pchild, stuck);
 }
 
 #else /* _WIN32 */
@@ -801,7 +922,7 @@ static apr_status_t modrb_rec_write(modrb_abort_rec_t *r, apr_pool_t *p) {
  * and go on without the count. */
 #define MODRB_LOCK_WAIT_MS 10000
 
-static apr_status_t modrb_lock(apr_file_t **lf, apr_pool_t *p) {
+static apr_status_t modrb_lock_wait(apr_file_t **lf, apr_pool_t *p, int ms) {
     apr_status_t rv =
         apr_file_open(lf, modrb_abort_lockf,
                       APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_CREATE,
@@ -814,8 +935,7 @@ static apr_status_t modrb_lock(apr_file_t **lf, apr_pool_t *p) {
 
     for (waited = 0;; waited += 50) {
         rv = apr_file_lock(*lf, APR_FLOCK_EXCLUSIVE | APR_FLOCK_NONBLOCK);
-        if (rv == APR_SUCCESS || !APR_STATUS_IS_EAGAIN(rv) ||
-            waited >= MODRB_LOCK_WAIT_MS) {
+        if (rv == APR_SUCCESS || !APR_STATUS_IS_EAGAIN(rv) || waited >= ms) {
             break;
         }
         apr_sleep(apr_time_from_msec(50));
@@ -825,6 +945,10 @@ static apr_status_t modrb_lock(apr_file_t **lf, apr_pool_t *p) {
     }
 
     return rv;
+}
+
+static apr_status_t modrb_lock(apr_file_t **lf, apr_pool_t *p) {
+    return modrb_lock_wait(lf, p, MODRB_LOCK_WAIT_MS);
 }
 
 static void modrb_unlock(apr_file_t *lf) {
@@ -933,6 +1057,7 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
     DWORD code;
     int known;
 
+    modrb_pchild = pchild;
     modrb_abort_paths(pchild, s);
     modrb_abort_key_now(&modrb_key);
 
@@ -1037,7 +1162,35 @@ int modrb_abort_child_init(apr_pool_t *pchild, server_rec *s) {
 
 int modrb_abort_failed(void) { return apr_atomic_read32(&modrb_failed) != 0; }
 
-int modrb_abort_record(server_rec *s, int *n) {
+/* In httpd's parent, before the generation changes. Its child has written the
+ * marker before it signals, so only its predecessor, still draining, can have
+ * the lock; the parent waits for it half a second at most, and then takes the
+ * restart for an administrator's. */
+int modrb_abort_asked(server_rec *s) {
+    modrb_abort_key_t key;
+    modrb_abort_rec_t r;
+    apr_file_t *lf;
+    apr_pool_t *p;
+    int asked = 0;
+
+    apr_pool_create_unmanaged_ex(&p, NULL, NULL);
+    modrb_abort_paths(p, s);
+    modrb_abort_key_now(&key);
+    if (modrb_lock_wait(&lf, p, 500) == APR_SUCCESS) {
+        asked = modrb_rec_read(&r, p, NULL) > 0 &&
+                modrb_key_same_parent(&r, &key) && r.gen == key.gen &&
+                r.marker == key.gen;
+        modrb_unlock(lf);
+    }
+    modrb_abort_data = NULL;
+    modrb_abort_lockf = NULL;
+    apr_pool_destroy(p);
+
+    return asked;
+}
+
+int modrb_abort_record(modrb_srv_t *srv, int *n) {
+    server_rec *s = modrb_server(srv);
     apr_int64_t now = apr_time_sec(apr_time_now());
     apr_pool_t *p;
     apr_file_t *lf;
@@ -1094,7 +1247,9 @@ int modrb_abort_record(server_rec *s, int *n) {
     return r.failed != 0;
 }
 
-void modrb_abort_recycle(server_rec *s, apr_pool_t *pchild) {
+static void modrb_recycle(server_rec *s, apr_pool_t *pchild, int stuck) {
+    (void)pchild;
+    (void)stuck;
     /* mpm_winnt's graceful restart: a new child, the old one drains. It
      * re-reads the config and recycles every module of this instance. */
     ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
@@ -1130,6 +1285,104 @@ void modrb_crash_guard_thread(void) {
     signal(SIGFPE, modrb_crash_exit);
 }
 #endif /* _WIN32 */
+
+/* ------------------------------------------- a VM that doesn't stop (56) */
+
+/* The VM thread, once the VM has stopped. */
+void modrb_abort_recycle(modrb_srv_t *srv, apr_pool_t *pchild) {
+    if (apr_atomic_cas32(&modrb_recycled, 1, 0) == 0) {
+        modrb_recycle(modrb_server(srv), pchild, 0);
+    }
+}
+
+static void *APR_THREAD_FUNC modrb_limit_main(apr_thread_t *th, void *data) {
+    server_rec *s = data;
+    apr_time_t until = apr_time_now() + apr_time_from_sec(MODRB_VM_STOP_SEC);
+#ifndef _WIN32
+    sigset_t all;
+
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+#endif
+
+    (void)th;
+
+    while (apr_time_now() < until) {
+        if (apr_atomic_read32(&modrb_recycled)) {
+            return NULL;
+        }
+        apr_sleep(apr_time_from_msec(100));
+    }
+
+    /* If httpd is ending this child already, modrb_vm_stuck is its limit. */
+    if (modrb_httpd_stopping() ||
+        apr_atomic_cas32(&modrb_recycled, 1, 0) != 0) {
+        return NULL;
+    }
+
+    ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
+                 "mod_rb: Ruby has not stopped %d s after the app ended it (an "
+                 "at_exit or a request that doesn't end?); restarting the app "
+                 "without waiting for it",
+                 MODRB_VM_STOP_SEC);
+    modrb_recycle(s, modrb_pchild, 1);
+
+    return NULL;
+}
+
+void modrb_abort_begun(modrb_srv_t *srv) {
+    server_rec *s = modrb_server(srv);
+    apr_threadattr_t *attr;
+    apr_thread_t *th;
+    apr_pool_t *p;
+    apr_status_t rv;
+
+#ifndef _WIN32
+    /* The abort is counted. However this child ends now, it isn't again. */
+    modrb_mark_clean();
+#endif
+
+    /* Never freed: the thread may be there until the process ends. */
+    apr_pool_create_unmanaged_ex(&p, NULL, NULL);
+    rv = apr_threadattr_create(&attr, p);
+    if (rv == APR_SUCCESS) {
+        rv = apr_threadattr_detach_set(attr, 1);
+    }
+    if (rv == APR_SUCCESS) {
+        rv = apr_thread_create(&th, attr, modrb_limit_main, s, p);
+    }
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, rv, s,
+                     "mod_rb: could not start the thread that limits the "
+                     "app's end; it is waited for without a limit");
+    }
+}
+
+/*
+ * httpd ends this child and has seen to its connections, but Ruby is still
+ * there. Returning would free pools under its threads, so the process ends
+ * here, as cleanly as it can. Lost: pchild cleanups of other modules, as at an
+ * abort under worker and event.
+ */
+void modrb_vm_stuck(modrb_srv_t *srv) {
+    server_rec *s = modrb_server(srv);
+
+    ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s,
+                 "mod_rb: Ruby has not stopped within %d s (an at_exit or a "
+                 "request that doesn't end?); ending this child (pid %d) "
+                 "without waiting for it",
+                 MODRB_VM_STOP_SEC, (int)getpid());
+    modrb_output_drain();
+#ifdef _WIN32
+    modrb_abort_clean(s);
+    /* Not exit or _exit: they run the DLLs' detach code, which can wait for a
+     * lock that a stuck thread holds. */
+    TerminateProcess(GetCurrentProcess(), 0);
+#else
+    modrb_mark_clean();
+    _exit(0);
+#endif
+}
 
 #ifndef _WIN32
 /* Unix MPMs already restart a child that dies of a signal. */

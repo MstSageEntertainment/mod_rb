@@ -3,8 +3,10 @@
 mod_rb is an Apache httpd 2.4 module that runs a Rack 3 application inside
 httpd's own child process, with an embedded Ruby 4.0. There is no separate
 application server, so there is nothing else to start, supervise or proxy to.
+A virtual host can also have an app of its own, in a process that httpd starts
+and watches.
 
-- **One process to run:** httpd is the app server. TLS, logging, access
+- **One service to run:** httpd is the app server. TLS, logging, access
   control and static files stay httpd's.
 - **Files sent by httpd:** `send_file`, `Rack::Files` and `X-Sendfile` go out
   through httpd's own sendfile and Range handling, inside the directories you
@@ -15,11 +17,12 @@ application server, so there is nothing else to start, supervise or proxy to.
 
 ## Status
 
-Version `1.0.0`: the first release. Tested on:
+The current version is `1.1.0`. Its main addition is apps in virtual hosts;
+[CHANGELOG.md](CHANGELOG.md) has the rest. Tested on:
 
 - Windows with mpm_winnt;
-- Linux with the event and prefork MPMs (worker shares event's code path but
-  hasn't been run);
+- Linux with the event and prefork MPMs (worker shares event's code path; only
+  what a child does when its app ends Ruby is tested there);
 - httpd 2.4.69 and Ruby 4.0.9;
 - Rails 8.1 apps through `config.ru`.
 
@@ -46,11 +49,15 @@ Version `1.0.0`: the first release. Tested on:
   - an app that ends the VM gets a new child process;
   - an app that keeps doing so is stopped with 503 until an administrator
     restarts httpd.
+- **An app in a virtual host** has one process with one VM, also on Linux. If it
+  ends, only its virtual host is affected, and it is started again.
 
 ## Limits
 
-- **One app per httpd instance.** Run several apps as several instances
-  behind a front httpd ([deployment guide](docs/deployment.md)).
+- **One app in the main config, and one in each virtual host**
+  ([example](docs/virtual-hosts.md)). They all run as one account; apps that need
+  separate accounts run as several instances behind a front httpd
+  ([deployment guide](docs/deployment.md)).
 - **No `rack.hijack`,** so WebSockets and Action Cable need their own server
   behind the front.
 - **Only builds made with MSVC on Windows** (`x64-mswin64_140` Ruby). The
@@ -87,7 +94,7 @@ With a `Gemfile` (or `gems.rb`) next to `config.ru`, mod_rb loads
 the Ruby that mod_rb was built against.
 
 At startup the error log names the version:
-`mod_rb 0.13.0-dev (r72), built <date> with <compiler>`. The app can read it
+`mod_rb 1.1.0 (r123), built <date> with <compiler>`. The app can read it
 as `ModRb::VERSION` and `ModRb::REVISION`.
 
 ## Documentation
@@ -96,9 +103,12 @@ as `ModRb::VERSION` and `ModRb::REVISION`.
   on Windows
 - [docs/install-linux.md](docs/install-linux.md): building and installing on
   Linux
+- [docs/virtual-hosts.md](docs/virtual-hosts.md): two virtual hosts with an app
+  each, a complete example
 - [docs/directives.md](docs/directives.md): every directive, the app modes
   and the status codes mod_rb produces
 - [docs/deployment.md](docs/deployment.md): running apps in production
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [RELEASING.md](RELEASING.md): versions, branches and the release procedure
 
 ## License
